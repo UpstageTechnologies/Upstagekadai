@@ -12,6 +12,7 @@ import Icon from "react-native-vector-icons/MaterialCommunityIcons";
 import { collection, onSnapshot } from "firebase/firestore";
 import { auth, db } from "../../utils/firebaseConfig";
 import { useTheme } from "../../theme/ThemeContext";
+import { useResponsiveLayout } from "../../utils/responsive";
 
 export default function RestaurantDashboard({
   sales = [],
@@ -22,7 +23,7 @@ export default function RestaurantDashboard({
   handleRestrictedClick,
 }) {
   const { width } = useWindowDimensions();
-  const isTablet = width >= 768;
+  const { isCompact, isTablet, isPosSplit, isWide15Inch, horizPad } = useResponsiveLayout();
   const { theme } = useTheme();
 
   // Real-time listener for served orders ready for billing
@@ -129,166 +130,157 @@ export default function RestaurantDashboard({
 
   const avgOrderValue = totalOrders > 0 ? totalRevenue / totalOrders : 0;
 
-  return (
-    <ScrollView
-      showsVerticalScrollIndicator={false}
-      contentContainerStyle={[
-        styles.scrollContainer,
-        { paddingBottom: Platform.OS === "ios" ? 140 : 120 },
-      ]}
-    >
-      {/* 1. RESTAURANT QUICK ACTIONS BANNER */}
-      <View style={styles.quickActionsContainer}>
-        {/* SERVED TABLES BILLING ALERT */}
-        {servedOrders.length > 0 && (
-          <TouchableOpacity
-            style={styles.servedAlertBanner}
-            activeOpacity={0.85}
-            onPress={() => navigation.navigate("Sales")}
-          >
-            <View style={styles.servedAlertIconBox}>
-              <Icon name="bell-ring" size={24} color="#15803d" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: "row", alignItems: "center" }}>
-                <Text style={styles.servedAlertTitle}>
-                  {servedOrders.length} {servedOrders.length === 1 ? "Table" : "Tables"} Ready for Bill!
-                </Text>
-                <View style={styles.servedAlertBadge}>
-                  <Text style={styles.servedAlertBadgeText}>SERVED</Text>
-                </View>
-              </View>
-              <Text style={styles.servedAlertSub} numberOfLines={1}>
-                {servedOrders.map((o) => `${o.tableNo} (₹${Number(o.totalAmount || 0).toFixed(0)})`).join(", ")} • Tap to Bill Now
-              </Text>
-            </View>
-            <Icon name="chevron-right" size={24} color="#15803d" />
-          </TouchableOpacity>
-        )}
-
+  const renderQuickActions = () => (
+    <View style={styles.quickActionsContainer}>
+      {servedOrders.length > 0 && (
         <TouchableOpacity
-          style={[styles.actionBigBtn, { backgroundColor: "#16a34a" }]}
-          onPress={() => {
-            if (isLocked) setShowUpgradeModal(true);
-            else navigation.navigate("Sales");
-          }}
+          style={styles.servedAlertBanner}
           activeOpacity={0.85}
+          onPress={() => navigation.navigate("Sales")}
         >
-          <View style={styles.actionIconBox}>
-            <Icon name="cash-register" size={26} color="#16a34a" />
+          <View style={styles.servedAlertIconBox}>
+            <Icon name="bell-ring" size={24} color="#15803d" />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.actionBigTitle}>Sales Billing</Text>
-            <Text style={styles.actionBigSub}>Touch to take food orders</Text>
-          </View>
-          <Icon name="chevron-right" size={24} color="#ffffff" />
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.actionBigBtn, { backgroundColor: "#6366f1" }]}
-          onPress={() => {
-            if (isLocked) setShowUpgradeModal(true);
-            else navigation.navigate("Scan");
-          }}
-          activeOpacity={0.85}
-        >
-          <View style={styles.actionIconBox}>
-            <Icon name="food-fork-drink" size={26} color="#6366f1" />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.actionBigTitle}>Add Foods</Text>
-            <Text style={styles.actionBigSub}>Create new dishes & drinks</Text>
-          </View>
-          <Icon name="chevron-right" size={24} color="#ffffff" />
-        </TouchableOpacity>
-
-        {/* 3. KITCHEN DISPLAY SYSTEM (KDS) */}
-        <TouchableOpacity
-          style={[styles.actionBigBtn, { backgroundColor: "#ea580c" }]}
-          onPress={() => navigation.navigate("KitchenDisplay")}
-          activeOpacity={0.85}
-        >
-          <View style={styles.actionIconBox}>
-            <Icon name="chef-hat" size={26} color="#ea580c" />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.actionBigTitle}>Kitchen Display (KDS)</Text>
-            <Text style={styles.actionBigSub}>Live orders, cooking & dish ready</Text>
-          </View>
-          <Icon name="chevron-right" size={24} color="#ffffff" />
-        </TouchableOpacity>
-
-        {/* 4. WAITER ORDER & STAFF LOGINS ROW */}
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <TouchableOpacity
-            style={[styles.actionBigBtn, { flex: 1, backgroundColor: "#0284c7" }]}
-            onPress={() => navigation.navigate("WaiterOrder")}
-            activeOpacity={0.85}
-          >
-            <View style={[styles.actionIconBox, { width: 36, height: 36, marginRight: 8 }]}>
-              <Icon name="silverware-fork-knife" size={20} color="#0284c7" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.actionBigTitle, { fontSize: 13 }]}>Waiter KOT</Text>
-              <Text style={[styles.actionBigSub, { fontSize: 10 }]}>Table orders</Text>
-            </View>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.actionBigBtn, { flex: 1, backgroundColor: "#4f46e5" }]}
-            onPress={() => navigation.navigate("StaffCreation")}
-            activeOpacity={0.85}
-          >
-            <View style={[styles.actionIconBox, { width: 36, height: 36, marginRight: 8 }]}>
-              <Icon name="account-group" size={20} color="#4f46e5" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.actionBigTitle, { fontSize: 13 }]}>Staff Logins</Text>
-              <Text style={[styles.actionBigSub, { fontSize: 10 }]}>Waiter & Kitchen</Text>
-            </View>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* 2. MAIN REVENUE CARD */}
-      <TouchableOpacity activeOpacity={0.9} onPress={handleRestrictedClick}>
-        <View style={styles.mainRevenueCard}>
-          <View style={{ flex: 1, marginRight: 12 }}>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Icon name="silverware-fork-knife" size={16} color="#86efac" style={{ marginRight: 6 }} />
-              <Text style={styles.revenueCardLabel}>Total Restaurant Sales</Text>
+              <Text style={styles.servedAlertTitle}>
+                {servedOrders.length} {servedOrders.length === 1 ? "Table" : "Tables"} Ready for Bill!
+              </Text>
+              <View style={styles.servedAlertBadge}>
+                <Text style={styles.servedAlertBadgeText}>SERVED</Text>
+              </View>
             </View>
-            <Text
-              style={styles.revenueAmount}
-              numberOfLines={1}
-              adjustsFontSizeToFit={true}
-              minimumFontScale={0.75}
-            >
-              {isLocked ? "🔒 Locked" : `₹ ${totalRevenue.toFixed(2)}`}
-            </Text>
-            <Text style={styles.ordersCountText}>
-              {totalOrders} total completed orders • Avg ₹{avgOrderValue.toFixed(0)} / order
+            <Text style={styles.servedAlertSub} numberOfLines={1}>
+              {servedOrders.map((o) => `${o.tableNo} (₹${Number(o.totalAmount || 0).toFixed(0)})`).join(", ")} • Tap to Bill Now
             </Text>
           </View>
+          <Icon name="chevron-right" size={24} color="#15803d" />
+        </TouchableOpacity>
+      )}
 
-          <TouchableOpacity
-            style={styles.journalBtn}
-            onPress={() => {
-              if (isLocked) setShowUpgradeModal(true);
-              else navigation.navigate("JournalEntry");
-            }}
-            activeOpacity={0.8}
-          >
-            <Icon name="book-outline" size={24} color="#16a34a" />
-          </TouchableOpacity>
+      <TouchableOpacity
+        style={[styles.actionBigBtn, { backgroundColor: "#16a34a" }]}
+        onPress={() => {
+          if (isLocked) setShowUpgradeModal(true);
+          else navigation.navigate("Sales");
+        }}
+        activeOpacity={0.85}
+      >
+        <View style={styles.actionIconBox}>
+          <Icon name="cash-register" size={26} color="#16a34a" />
         </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.actionBigTitle}>Sales Billing</Text>
+          <Text style={styles.actionBigSub}>Touch to take food orders</Text>
+        </View>
+        <Icon name="chevron-right" size={24} color="#ffffff" />
       </TouchableOpacity>
 
-      {/* 3. 4 KEY METRIC CARDS */}
-      <View style={[styles.statsGrid, isTablet && styles.tabletStatsGrid]}>
-        {/* Today Sales */}
+      <TouchableOpacity
+        style={[styles.actionBigBtn, { backgroundColor: "#6366f1" }]}
+        onPress={() => {
+          if (isLocked) setShowUpgradeModal(true);
+          else navigation.navigate("Scan");
+        }}
+        activeOpacity={0.85}
+      >
+        <View style={styles.actionIconBox}>
+          <Icon name="food-fork-drink" size={26} color="#6366f1" />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.actionBigTitle}>Add Foods</Text>
+          <Text style={styles.actionBigSub}>Create new dishes & drinks</Text>
+        </View>
+        <Icon name="chevron-right" size={24} color="#ffffff" />
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={[styles.actionBigBtn, { backgroundColor: "#ea580c" }]}
+        onPress={() => navigation.navigate("KitchenDisplay")}
+        activeOpacity={0.85}
+      >
+        <View style={styles.actionIconBox}>
+          <Icon name="chef-hat" size={26} color="#ea580c" />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.actionBigTitle}>Kitchen Display (KDS)</Text>
+          <Text style={styles.actionBigSub}>Live orders, cooking & dish ready</Text>
+        </View>
+        <Icon name="chevron-right" size={24} color="#ffffff" />
+      </TouchableOpacity>
+
+      <View style={{ flexDirection: "row", gap: 10 }}>
         <TouchableOpacity
-          style={[styles.statCard, isTablet && styles.tabletStatCard, { backgroundColor: theme.card }]}
+          style={[styles.actionBigBtn, isCompact && { padding: 11 }, { flex: 1, backgroundColor: "#0284c7" }]}
+          onPress={() => navigation.navigate("WaiterOrder")}
+          activeOpacity={0.85}
+        >
+          <View style={[styles.actionIconBox, { width: 34, height: 34, marginRight: 8 }]}>
+            <Icon name="silverware-fork-knife" size={19} color="#0284c7" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.actionBigTitle, { fontSize: 13 }]} numberOfLines={1}>Waiter KOT</Text>
+            <Text style={[styles.actionBigSub, { fontSize: 10 }]} numberOfLines={1}>Table orders</Text>
+          </View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.actionBigBtn, isCompact && { padding: 11 }, { flex: 1, backgroundColor: "#4f46e5" }]}
+          onPress={() => navigation.navigate("StaffCreation")}
+          activeOpacity={0.85}
+        >
+          <View style={[styles.actionIconBox, { width: 34, height: 34, marginRight: 8 }]}>
+            <Icon name="account-group" size={19} color="#4f46e5" />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.actionBigTitle, { fontSize: 13 }]} numberOfLines={1}>Staff Logins</Text>
+            <Text style={[styles.actionBigSub, { fontSize: 10 }]} numberOfLines={1}>Waiter & Kitchen</Text>
+          </View>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
+  const renderRevenueCard = () => (
+    <TouchableOpacity activeOpacity={0.9} onPress={handleRestrictedClick}>
+      <View style={styles.mainRevenueCard}>
+        <View style={{ flex: 1, marginRight: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <Icon name="silverware-fork-knife" size={16} color="#86efac" style={{ marginRight: 6 }} />
+            <Text style={styles.revenueCardLabel}>Total Restaurant Sales</Text>
+          </View>
+          <Text
+            style={[styles.revenueAmount, isCompact && { fontSize: 27 }]}
+            numberOfLines={1}
+            adjustsFontSizeToFit={true}
+            minimumFontScale={0.75}
+          >
+            {isLocked ? "🔒 Locked" : `₹ ${totalRevenue.toFixed(2)}`}
+          </Text>
+          <Text style={styles.ordersCountText}>
+            {totalOrders} total completed orders • Avg ₹{avgOrderValue.toFixed(0)} / order
+          </Text>
+        </View>
+
+        <TouchableOpacity
+          style={styles.journalBtn}
+          onPress={() => {
+            if (isLocked) setShowUpgradeModal(true);
+            else navigation.navigate("JournalEntry");
+          }}
+          activeOpacity={0.8}
+        >
+          <Icon name="book-outline" size={24} color="#16a34a" />
+        </TouchableOpacity>
+      </View>
+    </TouchableOpacity>
+  );
+
+  const renderMetricsAndLists = () => (
+    <>
+      <View style={[styles.statsGrid, isTablet && !isPosSplit && styles.tabletStatsGrid]}>
+        <TouchableOpacity
+          style={[styles.statCard, isTablet && !isPosSplit && styles.tabletStatCard, { backgroundColor: theme.card }]}
           onPress={handleRestrictedClick}
           activeOpacity={0.8}
         >
@@ -303,9 +295,8 @@ export default function RestaurantDashboard({
           </View>
         </TouchableOpacity>
 
-        {/* Today Orders */}
         <TouchableOpacity
-          style={[styles.statCard, isTablet && styles.tabletStatCard, { backgroundColor: theme.card }]}
+          style={[styles.statCard, isTablet && !isPosSplit && styles.tabletStatCard, { backgroundColor: theme.card }]}
           onPress={handleRestrictedClick}
           activeOpacity={0.8}
         >
@@ -320,9 +311,8 @@ export default function RestaurantDashboard({
           </View>
         </TouchableOpacity>
 
-        {/* Month Sales */}
         <TouchableOpacity
-          style={[styles.statCard, isTablet && styles.tabletStatCard, { backgroundColor: theme.card }]}
+          style={[styles.statCard, isTablet && !isPosSplit && styles.tabletStatCard, { backgroundColor: theme.card }]}
           onPress={handleRestrictedClick}
           activeOpacity={0.8}
         >
@@ -337,9 +327,8 @@ export default function RestaurantDashboard({
           </View>
         </TouchableOpacity>
 
-        {/* Month Orders */}
         <TouchableOpacity
-          style={[styles.statCard, isTablet && styles.tabletStatCard, { backgroundColor: theme.card }]}
+          style={[styles.statCard, isTablet && !isPosSplit && styles.tabletStatCard, { backgroundColor: theme.card }]}
           onPress={handleRestrictedClick}
           activeOpacity={0.8}
         >
@@ -355,7 +344,6 @@ export default function RestaurantDashboard({
         </TouchableOpacity>
       </View>
 
-      {/* 4. TOP SELLING FOOD ITEMS */}
       <View style={[styles.sectionBox, { backgroundColor: theme.card }]}>
         <View style={styles.sectionHeaderRow}>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
@@ -400,7 +388,6 @@ export default function RestaurantDashboard({
         )}
       </View>
 
-      {/* 5. RECENT SALES PREVIEW */}
       <View style={[styles.sectionBox, { backgroundColor: theme.card, marginTop: 14 }]}>
         <View style={styles.sectionHeaderRow}>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
@@ -436,6 +423,38 @@ export default function RestaurantDashboard({
           })
         )}
       </View>
+    </>
+  );
+
+  return (
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={[
+        styles.scrollContainer,
+        {
+          paddingHorizontal: horizPad,
+          paddingBottom: Platform.OS === "ios" ? 140 : 120,
+        },
+        isPosSplit && { maxWidth: isWide15Inch ? 1360 : 1180, width: "100%", alignSelf: "center" },
+      ]}
+    >
+      {isPosSplit ? (
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 20 }}>
+          <View style={{ flex: 0.95 }}>
+            {renderQuickActions()}
+            {renderRevenueCard()}
+          </View>
+          <View style={{ flex: 1.15 }}>
+            {renderMetricsAndLists()}
+          </View>
+        </View>
+      ) : (
+        <>
+          {renderQuickActions()}
+          {renderRevenueCard()}
+          {renderMetricsAndLists()}
+        </>
+      )}
     </ScrollView>
   );
 }

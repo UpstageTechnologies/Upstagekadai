@@ -3,9 +3,59 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    function isMaster() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "master";
+    }
+
+    function isShopOwnerOrMaster(userId) {
+      return request.auth != null && (request.auth.uid == userId || isMaster());
+    }
+
+    function notOtherShopOwner(userId) {
+      return request.auth == null || request.auth.uid == userId || isMaster();
+    }
+
+    function isActiveShopStaff(userId, staffId) {
+      return staffId is string &&
+        staffId.size() > 0 &&
+        exists(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)) &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.isActive != false &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.status != "inactive";
+    }
+
+    function isAuthorizedTerminalStaff(userId, termData, staffId) {
+      return termData != null &&
+        termData.status == "active" &&
+        termData.assignedStaffIds is list &&
+        staffId in termData.assignedStaffIds &&
+        isActiveShopStaff(userId, staffId);
+    }
+
+    function isAuthorizedTerminalStaffById(userId, terminalId, staffId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/terminals/$(terminalId)) &&
+        isAuthorizedTerminalStaff(
+          userId,
+          get(/databases/$(database)/documents/users/$(userId)/terminals/$(terminalId)).data,
+          staffId
+        );
+    }
+
+    function isApprovedFinanceStaff(userId, staffId) {
+      return isActiveShopStaff(userId, staffId) &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.role in ["finance_manager", "accountant"] &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.get("approvalStatus", "approved") == "approved";
+    }
+
+    function isFinanceManagerStaff(userId, staffId) {
+      return isActiveShopStaff(userId, staffId) &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.role == "finance_manager" &&
+        get(/databases/$(database)/documents/users/$(userId)/staffs/$(staffId)).data.get("approvalStatus", "approved") == "approved";
+    }
+
     match /staffs/{staffId} {
-      allow read: if true;
-      allow write: if request.auth != null;
+      allow read, write: if true;
     }
 
     match /kitchen_orders/{orderId} {
@@ -14,8 +64,12 @@ service cloud.firestore {
 
     /* ================= DELIVERY ORDERS (GLOBAL DISPATCH) ================= */
     match /delivery_orders/{orderId} {
-      // Authenticated users (shop owners and delivery staff) can read
-      allow read: if request.auth != null;
+      // Authenticated users or assigned active shop delivery staff can read
+      allow read: if request.auth != null || (
+        resource != null &&
+        resource.data.shopId is string &&
+        isActiveShopStaff(resource.data.shopId, resource.data.get("assignedStaffId", ""))
+      );
 
       // Only authorized shop owner (or master) can create delivery tasks for their own shop
       allow create: if request.auth != null && (
@@ -23,8 +77,12 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "master"
       );
 
-      // Authorized shop owners and delivery partners can update order status
-      allow update: if request.auth != null;
+      // Authorized shop owners and assigned active delivery partners can update order status
+      allow update: if request.auth != null || (
+        resource != null &&
+        resource.data.shopId is string &&
+        isActiveShopStaff(resource.data.shopId, resource.data.get("assignedStaffId", ""))
+      );
 
       // Prevent deletion to maintain complete audit trail
       allow delete: if false;
@@ -48,13 +106,51 @@ service cloud.firestore {
       match /global_inventory/{itemId} {
         allow read, write: if true;
       }
+      match /restaurant_menu/{itemId} {
+        allow read, write: if true;
+      }
       match /categories/{catId} {
         allow read: if true;
-        allow write: if request.auth != null && request.auth.uid == userId;
+        allow write: if true;
       }
 
       /* 🍳 RESTAURANT KITCHEN ORDERS (KOT) - Waiter, Kitchen & Master Access */
       match /kitchen_orders/{orderId} {
+        allow read, write: if true;
+      }
+
+      /* 🧾 SALES & INVOICE RECORDS - Counter Billing & Checkout */
+      match /sales/{saleId} {
+        allow read, write: if true;
+      }
+
+      /* 🛒 ACTIVE CART - Web & Mobile POS Cloud Sync */
+      match /active_cart/{cartId} {
+        allow read, write: if true;
+      }
+
+      /* ⏸️ HELD ORDERS - POS Hold & Resume Bills */
+      match /held_orders/{orderId} {
+        allow read, write: if true;
+      }
+
+      /* 📉 WASTE & SPOILAGE MANAGEMENT (Shop & Restaurant) */
+      match /waste_records/{wasteId} {
+        allow read, write: if true;
+      }
+      match /expired_products/{expiredId} {
+        allow read, write: if true;
+      }
+
+      /* 🥘 RESTAURANT RAW MATERIALS & RECIPES */
+      match /raw_materials/{rawId} {
+        allow read, write: if true;
+      }
+      match /recipes/{recipeId} {
+        allow read, write: if true;
+      }
+
+      match /staffs/{staffId} {
         allow read, write: if true;
       }
 
@@ -86,8 +182,340 @@ service cloud.firestore {
       /* 🛵 SHOP-LEVEL DELIVERY ORDERS */
       match /delivery_orders/{orderId} {
         allow read: if true;
-        allow create, update: if request.auth != null;
+        allow create, update: if request.auth != null || isActiveShopStaff(
+          userId,
+          request.resource.data.get("assignedStaffId", "")
+        );
         allow delete: if false;
+      }
+
+      /* 👥 SHOP CRM CUSTOMERS, KHATA LEDGER & LOYALTY */
+      match /customers/{customerPhone} {
+        allow read, write: if true;
+
+        match /ledger/{txnId} {
+          allow read, write: if true;
+        }
+      }
+
+      /* 🏥 MEDICAL: HOSPITAL ROOM & LAB MANAGEMENT */
+      match /pharmacy_rooms/{roomId} {
+        allow read: if true;
+        allow write: if request.auth != null && (
+          request.auth.uid == userId ||
+          request.resource.data.ownerUid == userId
+        );
+      }
+
+      match /pharmacy_room_categories/{catId} {
+        allow read: if true;
+        allow write: if request.auth != null && (
+          request.auth.uid == userId ||
+          request.resource.data.ownerUid == userId
+        );
+      }
+
+      match /lab_categories/{catId} {
+        allow read: if true;
+        allow write: if request.auth != null && (
+          request.auth.uid == userId ||
+          request.resource.data.ownerUid == userId
+        );
+      }
+
+      match /lab_tests/{testId} {
+        allow read: if true;
+        allow write: if request.auth != null && (
+          request.auth.uid == userId ||
+          request.resource.data.ownerUid == userId
+        );
+      }
+
+      /* 🖥️ FLOOR & POS TERMINAL ARCHITECTURE */
+      match /floors/{floorId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create, update: if isShopOwnerOrMaster(userId) &&
+          request.resource.data.shopId == userId;
+        allow delete: if isShopOwnerOrMaster(userId);
+      }
+
+      match /terminals/{terminalId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if isShopOwnerOrMaster(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.floorId is string &&
+          request.resource.data.code is string;
+        allow delete: if isShopOwnerOrMaster(userId) &&
+          resource.data.sessionStatus != "open";
+        allow update: if (
+          isShopOwnerOrMaster(userId) &&
+          request.resource.data.shopId == userId
+        ) || (
+          notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "sessionStatus",
+            "currentSessionId",
+            "activeStaffId",
+            "activeStaffName",
+            "lastActiveAt",
+            "deviceInfo",
+            "updatedAt"
+          ]) &&
+          isAuthorizedTerminalStaff(
+            userId,
+            resource.data,
+            request.resource.data.activeStaffId != null
+              ? request.resource.data.activeStaffId
+              : resource.data.activeStaffId
+          )
+        );
+
+        match /sessions/{sessionId} {
+          allow read: if notOtherShopOwner(userId);
+          allow create: if notOtherShopOwner(userId) &&
+            request.resource.data.shopId == userId &&
+            request.resource.data.terminalId == terminalId &&
+            (
+              isShopOwnerOrMaster(userId) ||
+              isAuthorizedTerminalStaffById(userId, terminalId, request.resource.data.staffId)
+            );
+          allow update: if notOtherShopOwner(userId) &&
+            request.resource.data.shopId == userId &&
+            (
+              isShopOwnerOrMaster(userId) ||
+              isAuthorizedTerminalStaffById(userId, terminalId, resource.data.staffId)
+            );
+          allow delete: if false;
+        }
+
+        match /transactions/{transactionId} {
+          allow read: if notOtherShopOwner(userId);
+          allow create: if notOtherShopOwner(userId) &&
+            request.resource.data.shopId == userId &&
+            request.resource.data.terminalId == terminalId &&
+            (
+              isShopOwnerOrMaster(userId) ||
+              isAuthorizedTerminalStaffById(userId, terminalId, request.resource.data.staffId)
+            );
+          allow update: if notOtherShopOwner(userId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              "status",
+              "refundReason",
+              "refundedBy",
+              "refundedAtMs",
+              "updatedAt"
+            ]) &&
+            (
+              isShopOwnerOrMaster(userId) ||
+              isAuthorizedTerminalStaffById(userId, terminalId, resource.data.staffId)
+            );
+          allow delete: if false;
+        }
+
+        /* 🏷️ TERMINAL-SPECIFIC CATEGORIES */
+        match /categories/{categoryId} {
+          allow read: if notOtherShopOwner(userId);
+          allow create, update: if isShopOwnerOrMaster(userId) &&
+            request.resource.data.shopId == userId &&
+            request.resource.data.terminalId == terminalId;
+          allow delete: if isShopOwnerOrMaster(userId);
+        }
+
+        /* 🛍️ TERMINAL PRODUCT ASSIGNMENTS (MODEL A INDEPENDENT & MODEL B SHARED OVERRIDES) */
+        match /products/{assignmentId} {
+          allow read: if notOtherShopOwner(userId);
+          allow create, update: if isShopOwnerOrMaster(userId) &&
+            request.resource.data.shopId == userId &&
+            request.resource.data.terminalId == terminalId &&
+            (request.resource.data.productSource in ["independent", "shared"]) &&
+            (request.resource.data.stockMode in ["independent", "shared"]);
+          allow delete: if isShopOwnerOrMaster(userId);
+        }
+
+        /* 📦 TERMINAL INDEPENDENT STOCK LEDGER */
+        match /inventory/{productId} {
+          allow read: if notOtherShopOwner(userId);
+          allow create, update: if notOtherShopOwner(userId) &&
+            request.resource.data.shopId == userId &&
+            request.resource.data.terminalId == terminalId &&
+            (
+              request.resource.data.stockQuantity >= 0 ||
+              get(/databases/$(database)/documents/users/$(userId)).data.allowNegativeStock == true
+            ) &&
+            (
+              isShopOwnerOrMaster(userId) ||
+              isAuthorizedTerminalStaffById(userId, terminalId, request.resource.data.updatedByStaffId)
+            );
+          allow delete: if isShopOwnerOrMaster(userId);
+        }
+      }
+
+      /* 📜 IMMUTABLE STOCK MOVEMENT AUDIT TRAIL */
+      match /stock_movements/{movementId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            isAuthorizedTerminalStaffById(userId, request.resource.data.terminalId, request.resource.data.staffId)
+          );
+        allow update, delete: if false;
+      }
+
+      /* ================= FINANCE MANAGER & ACCOUNTING LEDGER ================= */
+      match /finance_incomes/{incomeId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.amount > 0 &&
+          (isShopOwnerOrMaster(userId) || isApprovedFinanceStaff(userId, request.resource.data.createdById));
+        allow update: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              request.resource.data.isReversed == true &&
+              isFinanceManagerStaff(userId, request.resource.data.reversedById)
+            ) ||
+            isApprovedFinanceStaff(userId, request.resource.data.createdById)
+          );
+        allow delete: if false;
+      }
+
+      match /finance_expenses/{expenseId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.amount > 0 &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              isActiveShopStaff(userId, request.resource.data.requestedById) &&
+              request.resource.data.status == "pending_approval"
+            )
+          );
+        allow update: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              resource.data.status == "pending_approval" &&
+              request.resource.data.status in ["approved", "rejected"] &&
+              request.resource.data.approvedById != resource.data.requestedById &&
+              isFinanceManagerStaff(userId, request.resource.data.approvedById)
+            ) ||
+            (
+              resource.data.status == "approved" &&
+              request.resource.data.status == "paid" &&
+              isApprovedFinanceStaff(userId, request.resource.data.paidById)
+            )
+          );
+        allow delete: if false;
+      }
+
+      match /finance_bank_accounts/{accountId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create, update: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (isShopOwnerOrMaster(userId) || isApprovedFinanceStaff(userId, request.resource.data.get("updatedById", "")));
+        allow delete: if isShopOwnerOrMaster(userId);
+      }
+
+      match /finance_cash_bank_txns/{txnId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.amount > 0 &&
+          (isShopOwnerOrMaster(userId) || isApprovedFinanceStaff(userId, request.resource.data.createdById));
+        allow update, delete: if false;
+      }
+
+      match /finance_cash_reconciliations/{recId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (isShopOwnerOrMaster(userId) || isApprovedFinanceStaff(userId, request.resource.data.reconciledById));
+        allow update: if isShopOwnerOrMaster(userId);
+        allow delete: if false;
+      }
+
+      match /finance_supplier_payments/{paymentId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.amount > 0 &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              request.resource.data.status == "pending_approval" &&
+              isApprovedFinanceStaff(userId, request.resource.data.requestedById)
+            ) ||
+            (
+              request.resource.data.status == "paid" &&
+              isFinanceManagerStaff(userId, request.resource.data.approvedById)
+            )
+          );
+        allow update: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              resource.data.status == "pending_approval" &&
+              request.resource.data.status in ["paid", "rejected"] &&
+              isFinanceManagerStaff(userId, request.resource.data.approvedById)
+            )
+          );
+        allow delete: if false;
+      }
+
+      match /finance_budgets/{budgetId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          request.resource.data.allocatedAmount > 0 &&
+          (isShopOwnerOrMaster(userId) || isFinanceManagerStaff(userId, request.resource.data.createdById));
+        allow update: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (
+            isShopOwnerOrMaster(userId) ||
+            (
+              isFinanceManagerStaff(userId, request.resource.data.createdById) &&
+              request.resource.data.approvalStatus == resource.data.approvalStatus
+            )
+          );
+        allow delete: if isShopOwnerOrMaster(userId);
+      }
+
+      match /finance_audit_logs/{logId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if notOtherShopOwner(userId) &&
+          request.resource.data.shopId == userId &&
+          (isShopOwnerOrMaster(userId) || isActiveShopStaff(userId, request.resource.data.actorId));
+        allow update, delete: if false;
+      }
+
+      match /purchases/{purchaseId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create: if isShopOwnerOrMaster(userId) || notOtherShopOwner(userId);
+        allow update: if isShopOwnerOrMaster(userId) || (
+          notOtherShopOwner(userId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "paidAmount",
+            "paymentStatus",
+            "paidViaSupplierPaymentDoc",
+            "lastPaymentAtMs",
+            "dueDate",
+            "updatedAt"
+          ])
+        );
+        allow delete: if isShopOwnerOrMaster(userId);
+      }
+
+      match /owner_notifications/{notifId} {
+        allow read: if notOtherShopOwner(userId);
+        allow create, update: if notOtherShopOwner(userId);
+        allow delete: if isShopOwnerOrMaster(userId);
       }
 
       match /{subCollection}/{docId} {
@@ -114,6 +542,17 @@ service cloud.firestore {
 
       match /saved_addresses/{addressId} {
         allow read, write: if request.auth != null;
+      }
+
+      /* 🎁 SYNCED SHOP MEMBERSHIPS & IN-STORE DIGITAL POS BILLS (Cloud Function Managed) */
+      match /shop_memberships/{shopId} {
+        allow read: if request.auth != null && request.auth.uid == customerId;
+        allow write: if false;
+      }
+
+      match /pos_bills/{billId} {
+        allow read: if request.auth != null && request.auth.uid == customerId;
+        allow write: if false;
       }
     }
 

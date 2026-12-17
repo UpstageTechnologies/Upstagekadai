@@ -27,6 +27,7 @@ import {
 import { auth, db } from "../../utils/firebaseConfig";
 import { getSession, saveSession, clearSession } from "../../utils/session";
 import { useTheme } from "../../theme/ThemeContext";
+import { useResponsiveLayout } from "../../utils/responsive";
 
 // Time formatting helper for KDS orders
 const getElapsedTime = (timestamp, createdAtMs) => {
@@ -71,7 +72,8 @@ const getUrgencyColor = (timestamp, createdAtMs) => {
 
 export default function KitchenDisplayScreen({ navigation }) {
   const { width } = useWindowDimensions();
-  const isTablet = width >= 768;
+  const { isCompact, isLandscape, isTablet, isWide15Inch } = useResponsiveLayout();
+  const kdsColumns = isWide15Inch ? 3 : isTablet || isLandscape ? 2 : 1;
 
   const themeContext = useTheme() || {};
   const theme = themeContext.theme || {};
@@ -327,15 +329,15 @@ export default function KitchenDisplayScreen({ navigation }) {
           <View style={styles.kitchenIconBadge}>
             <Icon name="chef-hat" size={26} color="#ffffff" />
           </View>
-          <View>
+          <View style={{ flex: 1, minWidth: 0 }}>
             <View style={styles.titleRow}>
-              <Text style={styles.headerTitle}>Kitchen Display (KDS)</Text>
+              <Text style={[styles.headerTitle, isCompact && { fontSize: 15 }, { flexShrink: 1 }]} numberOfLines={1}>Kitchen Display (KDS)</Text>
               <View style={styles.liveIndicator}>
                 <View style={styles.liveDot} />
                 <Text style={styles.liveText}>LIVE</Text>
               </View>
             </View>
-            <Text style={styles.headerSubtitle}>
+            <Text style={styles.headerSubtitle} numberOfLines={1}>
               {restaurantName} • {chefName} {staffId ? `(${staffId})` : ""}
             </Text>
           </View>
@@ -346,6 +348,7 @@ export default function KitchenDisplayScreen({ navigation }) {
           <TouchableOpacity
             style={[
               styles.headerIconButton,
+              isCompact && { width: 34, height: 34, marginRight: 6 },
               soundEnabled && styles.headerIconButtonActive,
             ]}
             onPress={() => {
@@ -367,12 +370,12 @@ export default function KitchenDisplayScreen({ navigation }) {
 
           {/* Logout */}
           <TouchableOpacity
-            style={styles.logoutButton}
+            style={[styles.logoutButton, isCompact && { paddingHorizontal: 9, paddingVertical: 7 }]}
             onPress={handleLogout}
             activeOpacity={0.8}
           >
-            <Icon name="logout" size={18} color="#ffffff" style={{ marginRight: 6 }} />
-            <Text style={styles.logoutText}>Logout</Text>
+            <Icon name="logout" size={18} color="#ffffff" style={!isCompact && { marginRight: 6 }} />
+            {!isCompact && <Text style={styles.logoutText}>Logout</Text>}
           </TouchableOpacity>
         </View>
       </View>
@@ -472,8 +475,8 @@ export default function KitchenDisplayScreen({ navigation }) {
         <FlatList
           data={filteredOrders}
           keyExtractor={(item) => item.id}
-          numColumns={isTablet ? 2 : 1}
-          key={isTablet ? "tablet-2-col" : "mobile-1-col"}
+          numColumns={kdsColumns}
+          key={`kds-cols-${kdsColumns}`}
           contentContainerStyle={styles.listContainer}
           renderItem={({ item }) => {
             const urgencyColor = getUrgencyColor(item.createdAt, item.createdAtMs);
@@ -483,7 +486,7 @@ export default function KitchenDisplayScreen({ navigation }) {
               <View
                 style={[
                   styles.orderCard,
-                  isTablet && styles.orderCardTablet,
+                  kdsColumns > 1 && styles.orderCardTablet,
                   { borderLeftColor: urgencyColor, borderLeftWidth: 6 },
                 ]}
               >

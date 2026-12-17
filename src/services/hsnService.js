@@ -222,6 +222,24 @@ const tokenize = (text) => {
 };
 
 /**
+ * Normalize regional/phonetic spelling variations (e.g. "karupati" -> "karupatti", "mitai" -> "mittai"/"mithai").
+ */
+const normalizePhonetic = (word) => {
+  if (!word) return "";
+  return String(word)
+    .toLowerCase()
+    .replace(/th/g, "t")
+    .replace(/dh/g, "d")
+    .replace(/bh/g, "b")
+    .replace(/kh/g, "k")
+    .replace(/gh/g, "g")
+    .replace(/ph/g, "f")
+    .replace(/([a-z])\1+/g, "$1")
+    .replace(/ies$/, "y")
+    .replace(/s$/, "");
+};
+
+/**
  * Search HSN classifications based on query and/or product details.
  * Prioritizes product type, category, and subcategory over brand name.
  * 
@@ -264,6 +282,7 @@ export const searchHSNByProductDetails = async ({
     const itemDescLower = item.description.toLowerCase();
     const itemCatLower = item.category.toLowerCase();
     const itemKeywords = item.keywords || [];
+    const phoneticKeywords = itemKeywords.map(normalizePhonetic);
 
     // 1. Direct code matching
     if (isNumericQuery) {
@@ -285,6 +304,7 @@ export const searchHSNByProductDetails = async ({
     for (const q of queryTokens) {
       if (itemCode.includes(q)) score += 80;
       if (itemKeywords.includes(q)) score += 40;
+      else if (q.length >= 3 && phoneticKeywords.includes(normalizePhonetic(q))) score += 22;
       if (itemDescLower.includes(q)) score += 35;
       if (itemCatLower.includes(q)) score += 15;
     }
@@ -292,6 +312,7 @@ export const searchHSNByProductDetails = async ({
     // 3. Product Name tokens (Highest weight for product classification)
     for (const n of nameTokens) {
       if (itemKeywords.includes(n)) score += 30;
+      else if (n.length >= 3 && phoneticKeywords.includes(normalizePhonetic(n))) score += 22;
       if (itemDescLower.includes(n)) score += 25;
       if (itemCatLower.includes(n)) score += 10;
     }
@@ -299,6 +320,7 @@ export const searchHSNByProductDetails = async ({
     // 4. Subcategory tokens (Specific product grouping)
     for (const s of subTokens) {
       if (itemKeywords.includes(s)) score += 25;
+      else if (s.length >= 3 && phoneticKeywords.includes(normalizePhonetic(s))) score += 18;
       if (itemDescLower.includes(s)) score += 20;
       if (itemCatLower.includes(s)) score += 12;
     }
@@ -391,6 +413,239 @@ export const suggestHSNCode = async ({
   };
 };
 
+const BROAD_HSN_FALLBACKS = [
+  {
+    patterns: ["sweet", "mithai", "mitai", "mittai", "halwa", "laddu", "ladoo", "chikki", "candy", "toffee", "jaggery", "karupati", "karupatti", "dessert", "kheer", "payasam", "mysore pak", "jangiri", "athirasam", "kova", "barfi", "burfi"],
+    hsnCode: "17049090",
+    description: "Sugar confectionery & traditional Indian sweets (Karupatti Mittai, Kadalai Mittai, Chikki, Halwa, Mithai, Candies)",
+    category: "Sweets & Confectionery / Traditional Sweets",
+    chapter: "17",
+    gstRate: "5%",
+  },
+  {
+    patterns: ["bakery", "cake", "bread", "bun", "biscuit", "cookie", "pastry", "rusk", "puff"],
+    hsnCode: "19059010",
+    description: "Pastries and cakes (Bread, Plum cake, Sponge cake, Buns)",
+    category: "Bakery / Cakes & Bread",
+    chapter: "19",
+    gstRate: "5%",
+  },
+  {
+    patterns: ["drink", "juice", "beverage", "tea", "coffee", "soda", "water", "milkshake", "lassi"],
+    hsnCode: "20099000",
+    description: "Fruit juices and vegetable juices (Packaged juice, Milkshakes, Drinks)",
+    category: "Beverages / Juices",
+    chapter: "20",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["food", "snack", "eat", "meal", "dish", "curry", "fry", "roast", "podi", "mix", "pickle", "masala", "spice", "grocery", "kirana", "kitchen", "cook", "flour", "grain", "rice", "dal", "oil", "papad", "appalam"],
+    hsnCode: "21069099",
+    description: "Namkeen, mixtures, bhujia, chivda, savory snacks",
+    category: "Packaged Foods / Snacks",
+    chapter: "21",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["fruit", "mango", "apple", "banana", "orange", "grape", "melon", "guava", "papaya", "berry"],
+    hsnCode: "08045020",
+    description: "Mangoes, guavas and mangosteens, fresh",
+    category: "Fruits / Fresh Fruits",
+    chapter: "08",
+    gstRate: "0%",
+  },
+  {
+    patterns: ["veg", "vegetable", "greens", "leaf", "leaves", "keerai", "spinach", "carrot", "bean", "chilli"],
+    hsnCode: "07099990",
+    description: "Other fresh or chilled vegetables (Carrot, Beans, Brinjal, Okra, Drumstick, Greens)",
+    category: "Vegetables / Fresh",
+    chapter: "07",
+    gstRate: "0%",
+  },
+  {
+    patterns: ["shirt", "pant", "dress", "saree", "kurti", "cloth", "garment", "wear", "apparel", "textile", "cotton", "silk", "innerwear", "towel", "bedsheet", "lungi", "dhoti", "veshti"],
+    hsnCode: "62114210",
+    description: "Sarees, of cotton or silk or synthetic filaments",
+    category: "Garments / Traditional Wear",
+    chapter: "62",
+    gstRate: "5%",
+  },
+  {
+    patterns: ["shoe", "slipper", "chappal", "sandal", "footwear", "boot", "loafer", "sneaker"],
+    hsnCode: "64022000",
+    description: "Footwear with upper straps or thongs assembled to sole by plugs (Hawai Chappals, Flip-flops, Rubber Slippers)",
+    category: "Footwear / Slippers",
+    chapter: "64",
+    gstRate: "5%",
+  },
+  {
+    patterns: ["mobile", "phone", "charger", "cable", "earphone", "headphone", "speaker", "bulb", "light", "led", "battery", "electronic", "electrical", "switch", "fan", "mixer", "appliance"],
+    hsnCode: "85437099",
+    description: "Other electrical and electronic apparatus & accessories",
+    category: "Electronics / Accessories",
+    chapter: "85",
+    gstRate: "18%",
+  },
+  {
+    patterns: ["soap", "shampoo", "cream", "lotion", "powder", "paste", "brush", "deo", "perfume", "cosmetic", "beauty", "hair", "skin", "hygiene", "pad", "diaper"],
+    hsnCode: "33049910",
+    description: "Face creams, cold creams, moisturizers, vanishing creams",
+    category: "Personal Care / Skin Care",
+    chapter: "33",
+    gstRate: "18%",
+  },
+  {
+    patterns: ["detergent", "wash", "clean", "floor", "toilet", "phenyl", "broom", "mop", "scrub", "home care"],
+    hsnCode: "34029011",
+    description: "Washing powders / Laundry detergent powders",
+    category: "Home Care / Laundry",
+    chapter: "34",
+    gstRate: "18%",
+  },
+  {
+    patterns: ["book", "pen", "pencil", "paper", "notebook", "stationery", "file", "folder", "marker", "chart", "craft"],
+    hsnCode: "48202000",
+    description: "Exercise books, notebooks, registers, note pads",
+    category: "Stationery / Paper",
+    chapter: "48",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["steel", "iron", "metal", "screw", "bolt", "nail", "lock", "tool", "hardware", "pipe", "wire", "utensil", "vessel", "plate"],
+    hsnCode: "73239390",
+    description: "Table, kitchen or other household articles and parts thereof, of stainless steel (Utensils, plates, tumblers)",
+    category: "Household / Utensils",
+    chapter: "73",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["medicine", "tablet", "capsule", "ointment", "bandage", "pharma", "medical", "health", "herbal", "ayurvedic", "lehiyam"],
+    hsnCode: "30049099",
+    description: "Medicaments consisting of mixed or unmixed products for therapeutic uses (General tablets, pain relief, syrups)",
+    category: "Pharmacy / Medicine",
+    chapter: "30",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["pooja", "puja", "agarbatti", "camphor", "incense", "dhoop", "sambrani", "diya", "wick", "kumkum"],
+    hsnCode: "33074100",
+    description: "Agarbatti and other odoriferous preparations which operate by burning (Incense sticks)",
+    category: "Pooja / Household",
+    chapter: "33",
+    gstRate: "5%",
+  },
+  {
+    patterns: ["toy", "game", "gift", "doll", "ball", "sport", "puzzle"],
+    hsnCode: "95030090",
+    description: "Toys, dolls, puzzles, games and recreational articles",
+    category: "Toys & Games / Toys",
+    chapter: "95",
+    gstRate: "12%",
+  },
+  {
+    patterns: ["bag", "pouch", "wallet", "purse", "luggage", "backpack", "umbrella"],
+    hsnCode: "42029200",
+    description: "Bags, backpacks, handbags, school bags, wallets and travel cases",
+    category: "Accessories / Bags & Luggage",
+    chapter: "42",
+    gstRate: "18%",
+  },
+  {
+    patterns: ["plastic", "bucket", "mug", "container", "bottle", "box", "household", "home"],
+    hsnCode: "39249090",
+    description: "Plastic tableware, kitchenware, buckets, mugs and household articles",
+    category: "Household / Plasticware",
+    chapter: "39",
+    gstRate: "18%",
+  },
+];
+
+/**
+ * Resolve or automatically create an HSN classification for ANY product.
+ * 1. Searches HSN_DIRECTORY (with phonetic/spelling tolerance).
+ * 2. Falls back to broad CBIC GST chapter rules based on product/category/subcategory clues.
+ * 3. Guarantees a valid CBIC HSN code, description, mainCategory, and subcategory even for custom items.
+ *
+ * @param {object} params
+ * @returns {Promise<{ hsnCode: string, description: string, category: string, mainCategory: string, subcategory: string, chapter: string, gstRate: string, source: string, isAutoGenerated: boolean, candidates: Array<object> } | null>}
+ */
+export const resolveOrCreateHSN = async ({
+  category = "",
+  subcategory = "",
+  brand = "",
+  productName = "",
+} = {}) => {
+  const cleanName = String(productName || "").trim();
+  const cleanCat = String(category || "").trim();
+  const cleanSub = String(subcategory || "").trim();
+
+  if (!cleanName && !cleanCat && !cleanSub) {
+    return null;
+  }
+
+  const results = await searchHSNByProductDetails({
+    category: cleanCat,
+    subcategory: cleanSub,
+    brand,
+    productName: cleanName,
+    limit: 5,
+  });
+
+  if (results.length > 0 && results[0].score >= 12) {
+    const top = results[0];
+    const parts = (top.category || "General").split("/").map((p) => p.trim());
+    return {
+      ...top,
+      mainCategory: parts[0] || top.category || "General",
+      subcategory: parts[1] || parts[0] || "General",
+      isAutoGenerated: false,
+      candidates: results,
+    };
+  }
+
+  const combined = `${cleanName} ${cleanSub} ${cleanCat}`.toLowerCase();
+  const phoneticCombined = normalizePhonetic(combined);
+
+  for (const rule of BROAD_HSN_FALLBACKS) {
+    const matched = rule.patterns.some(
+      (pat) => combined.includes(pat) || phoneticCombined.includes(normalizePhonetic(pat))
+    );
+    if (matched) {
+      const parts = rule.category.split("/").map((p) => p.trim());
+      return {
+        hsnCode: rule.hsnCode,
+        description: rule.description,
+        category: rule.category,
+        mainCategory: parts[0] || "General",
+        subcategory: parts[1] || parts[0] || "General",
+        chapter: rule.chapter,
+        gstRate: rule.gstRate,
+        source: "Auto-Classified CBIC GST Schedule",
+        isAutoGenerated: true,
+        candidates: results,
+      };
+    }
+  }
+
+  // Final catch-all so NO product is ever left without a valid HSN code
+  const fallbackMain = cleanCat || "General";
+  const fallbackSub = cleanSub || (cleanCat ? `${cleanCat} Items` : "Retail Goods");
+  return {
+    hsnCode: "39269099",
+    description: cleanName
+      ? `${cleanName} - General retail goods and miscellaneous articles`
+      : "General retail goods and miscellaneous manufactured articles",
+    category: `${fallbackMain} / ${fallbackSub}`,
+    mainCategory: fallbackMain,
+    subcategory: fallbackSub,
+    chapter: "39",
+    gstRate: "18%",
+    source: "Auto-Classified CBIC GST Schedule",
+    isAutoGenerated: true,
+    candidates: results,
+  };
+};
+
 /**
  * Fast synchronous lookup of an HSN directory entry.
  * Checks exact match first, then prefix matching.
@@ -447,6 +702,65 @@ export const deriveCategoryFromHSN = (hsnCode) => {
     description: entry.description || "",
     gstRate: entry.gstRate || "",
   };
+};
+
+/**
+ * Extracts clean, deduplicated subcategory names from a comma-separated HSN description
+ * (e.g. "Namkeen, mixtures, bhujia, chivda, savory snacks" -> ["Namkeen", "Mixtures", "Bhujia", "Chivda", "Savory snacks"]).
+ * Splits only on top-level commas outside parentheses so parenthetical details stay intact.
+ *
+ * @param {string} description
+ * @returns {Array<string>}
+ */
+export const extractSubcategoryItemsFromDescription = (description) => {
+  if (!description || typeof description !== "string") return [];
+  const trimmed = description.replace(/\s+/g, " ").trim();
+  if (!trimmed) return [];
+
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("general retail goods and miscellaneous")) {
+    return [];
+  }
+
+  const rawParts = [];
+  let current = "";
+  let parenDepth = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "(") {
+      parenDepth += 1;
+      current += ch;
+    } else if (ch === ")") {
+      if (parenDepth > 0) parenDepth -= 1;
+      current += ch;
+    } else if (ch === "," && parenDepth === 0) {
+      rawParts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current) {
+    rawParts.push(current);
+  }
+
+  const seen = new Set();
+  const result = [];
+
+  for (const part of rawParts) {
+    const cleaned = part.replace(/\s+/g, " ").trim();
+    if (cleaned.length < 2 || cleaned.length > 80) continue;
+
+    const normalizedKey = cleaned.toLocaleLowerCase();
+    if (seen.has(normalizedKey)) continue;
+    seen.add(normalizedKey);
+
+    const formatted = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    result.push(formatted);
+  }
+
+  return result;
 };
 
 // Known common retail search synonyms and phonetic misspellings

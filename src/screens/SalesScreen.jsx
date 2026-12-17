@@ -16,18 +16,30 @@ import { SvgUri } from "react-native-svg";
 import { auth, db } from "../utils/firebaseConfig";
 import { onAuthStateChanged } from "firebase/auth";
 import { getEffectiveProductPrice } from "../utils/pricing";
-import { addDoc, serverTimestamp, collection, onSnapshot, doc, updateDoc, getDocs, deleteDoc, setDoc } from "firebase/firestore";
+import { addDoc, serverTimestamp, collection, onSnapshot, doc, updateDoc, getDocs, getCountFromServer, deleteDoc, setDoc } from "firebase/firestore";
 import QRCode from "react-native-qrcode-svg";
 import RestaurantSalesBilling from "./restaurant/RestaurantSalesBilling";
+import ShopSalesBilling from "./ShopSalesBilling";
 import { fetchAndCacheShopType, getCachedShopType, isRestaurantShop } from "../utils/restaurantMode";
 import { matchProductSearch } from "../services/hsnService";
 import upiPaymentService from "../services/upiPaymentService";
 import upiAutoDetectService from "../services/upiAutoDetectService";
 import paymentSound from "../utils/paymentSound";
+import { normalizePlanName, isSalesScannerLocked } from "../utils/subscriptionService";
+import { useResponsiveLayout } from "../utils/responsive";
+import { launchImageLibrary, launchCamera } from "react-native-image-picker";
+import { predictInventoryProductsFromPhoto } from "../services/productPhotoScannerService";
 
 function RetailSalesScreen({ navigation, route }) {
   const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const {
+    isLandscape,
+    isCompact,
+    isShortLandscape,
+    isTablet,
+    isPosSplit,
+    modalMaxWidth,
+  } = useResponsiveLayout();
 
   const { ScanBeep } = NativeModules;
   const [cameraPosition, setCameraPosition] = useState("back");
@@ -62,6 +74,12 @@ function RetailSalesScreen({ navigation, route }) {
   const [showHoldSuccess, setShowHoldSuccess] = useState(false);
   const [showSuccessOverlay, setShowSuccessOverlay] = useState(false);
   const [showScanToast, setShowScanToast] = useState(false);
+
+  // Subscription plan & sales scanner lock state
+  const [userPlan, setUserPlan] = useState("Basic");
+  const [salesCount, setSalesCount] = useState(0);
+  const normalizedPlan = normalizePlanName(userPlan);
+  const salesScannerLocked = isSalesScannerLocked(normalizedPlan, salesCount);
 
   // 🚀 AUTOMATIC UPI PAYMENT STATES
   const [upiStatus, setUpiStatus] = useState("IDLE"); // IDLE, CREATED, WAITING_FOR_PAYMENT, PROCESSING, SUCCESS, FAILED, EXPIRED, CANCELLED
@@ -111,6 +129,12 @@ function RetailSalesScreen({ navigation, route }) {
   const [userRazorpayKeyId, setUserRazorpayKeyId] = useState("");
   const [currentQrMode, setCurrentQrMode] = useState("generated");
   const [search, setSearch] = useState("");
+  const [isTakingPhoto, setIsTakingPhoto] = useState(false);
+  const [photoProductScanningLoading, setPhotoProductScanningLoading] = useState(false);
+  const [photoProductScanStatusText, setPhotoProductScanStatusText] = useState("");
+  const [photoPredictedModalVisible, setPhotoPredictedModalVisible] = useState(false);
+  const [photoPredictedItems, setPhotoPredictedItems] = useState([]);
+  const [photoUnmatchedCount, setPhotoUnmatchedCount] = useState(0);
   const themeContext = useTheme();
   const darkMode = Boolean(themeContext?.darkMode);
   const theme = themeContext?.theme || { background: "#f8fafc", card: "#ffffff", text: "#0f172a" };
@@ -131,13 +155,17 @@ function RetailSalesScreen({ navigation, route }) {
   const isCameraActive = Boolean(
     isFocused &&
     isActive &&
+    !salesScannerLocked &&
+    !isTakingPhoto &&
     !showReview &&
     !showReceiptModal &&
     !modalVisible &&
     !showHoldModal &&
     !showResumeModal &&
     !showUpiModal &&
-    !newCategoryModal
+    !newCategoryModal &&
+    !photoProductScanningLoading &&
+    !photoPredictedModalVisible
   );
 
   // =========================================================
@@ -197,6 +225,22 @@ function RetailSalesScreen({ navigation, route }) {
       }, { merge: true });
     } catch (e) {
       console.error("Cart sync error:", e);
+    }
+  };
+
+  const refreshSalesCount = async (uid) => {
+    if (!uid) return;
+    try {
+      const salesRef = collection(db, "users", uid, "sales");
+      if (typeof getCountFromServer === "function") {
+        const countSnap = await getCountFromServer(salesRef);
+        setSalesCount(countSnap.data().count);
+      } else {
+        const salesSnap = await getDocs(salesRef);
+        setSalesCount(salesSnap.size);
+      }
+    } catch (e) {
+      console.log("Sales count load error:", e);
     }
   };
 
@@ -297,6 +341,8 @@ function RetailSalesScreen({ navigation, route }) {
       const user = auth?.currentUser;
       if (!user) return;
 
+      refreshSalesCount(user.uid);
+
       let unsubscribeInventory;
       let unsubscribeCategories;
       let isSubscribed = true;
@@ -391,6 +437,7 @@ function RetailSalesScreen({ navigation, route }) {
           (snap) => {
             const data = snap.data();
             if (data) {
+              setUserPlan(data.userPlan || data.subscriptionPlan || data.plan || "Basic");
               setShopName(data.shopName || "MY SHOP");
               if (data.address) setShopAddress(data.address);
               if (data.phone) setShopPhone(data.phone);
@@ -845,6 +892,7 @@ function RetailSalesScreen({ navigation, route }) {
       }
 
       await addDoc(collection(db, "users", user.uid, "sales"), saleRecord);
+      setSalesCount(prev => prev + 1);
 
       if (activeResumedOrderId) {
         const updatedOrders = heldOrders.filter(o => o.id !== activeResumedOrderId);
@@ -1135,6 +1183,18 @@ function RetailSalesScreen({ navigation, route }) {
   // =========================================================
   const processScannedCode = async (rawCode) => {
     if (!rawCode) return;
+    if (salesScannerLocked) {
+      setScanAlertData({
+        visible: true,
+        type: "scanner_locked",
+        title: "Sales Scanner Locked",
+        message: normalizedPlan === "Partner"
+          ? "Partner plan uses manual sales only. Tap + or search products to add items manually."
+          : `You have completed ${salesCount} sales. Your ${normalizedPlan} plan allows manual sales only from here. Tap + or search products to add items manually.`,
+        code: String(rawCode)
+      });
+      return;
+    }
     if (scanLockRef.current) return;
     scanLockRef.current = true;
 
@@ -1246,7 +1306,235 @@ function RetailSalesScreen({ navigation, route }) {
     }
   };
 
+  // 📸 PRODUCT PHOTO VISUAL SCANNER HANDLERS (MATCH EXISTING INVENTORY PRODUCTS FOR SALES)
+  const handleOpenProductPhotoScanOptions = () => {
+    if (!inventory || inventory.length === 0) {
+      Alert.alert(
+        "No Inventory Products",
+        "Your inventory is empty. Add products to inventory first."
+      );
+      return;
+    }
+    Alert.alert(
+      "Scan Products by Photo 📸",
+      "Arrange products on the counter or table and take a photo to identify them from your inventory and add them to the bill",
+      [
+        {
+          text: "📷 Take Photo",
+          onPress: () => {
+            setIsTakingPhoto(true);
+            setTimeout(() => {
+              launchCamera(
+                { mediaType: "photo", quality: 0.85, includeBase64: true },
+                async (response) => {
+                  setIsTakingPhoto(false);
+                  if (response.didCancel || response.errorCode) {
+                    if (response.errorMessage) console.log("[SalesPhotoScan] Camera error:", response.errorMessage);
+                    return;
+                  }
+                  if (response.assets && response.assets.length > 0) {
+                    await handleProcessProductPhoto(response.assets[0]);
+                  }
+                }
+              );
+            }, 300);
+          },
+        },
+        {
+          text: "🖼️ Choose from Gallery",
+          onPress: () => {
+            launchImageLibrary(
+              { mediaType: "photo", quality: 0.85, includeBase64: true },
+              async (response) => {
+                if (response.didCancel || response.errorCode) return;
+                if (response.assets && response.assets.length > 0) {
+                  await handleProcessProductPhoto(response.assets[0]);
+                }
+              }
+            );
+          },
+        },
+        { text: "Cancel", style: "cancel" },
+      ]
+    );
+  };
+
+  const handleProcessProductPhoto = async (asset) => {
+    if (!asset) return;
+    setPhotoProductScanningLoading(true);
+    setPhotoProductScanStatusText("Matching arranged products with your inventory...");
+
+    try {
+      const result = await predictInventoryProductsFromPhoto({
+        imageUri: asset.uri,
+        base64: asset.base64,
+        inventoryItems: inventory,
+        mimeType: asset.type || "image/jpeg",
+      });
+
+      if (!result.success || !result.items || result.items.length === 0) {
+        setPhotoProductScanningLoading(false);
+        Alert.alert(
+          "No Matching Products Found",
+          result.error || "Could not match any products in this photo with your stored inventory. Ensure labels are visible and try again."
+        );
+        return;
+      }
+
+      const enrichedItems = result.items.map((matched) => {
+        const invItem = inventory.find(
+          (i) => (matched.id && i.id === matched.id) || (matched.barcode && i.barcode === matched.barcode)
+        );
+        const pricing = invItem ? getEffectiveProductPrice(invItem) : { valid: false };
+        const effectivePrice = pricing.valid
+          ? pricing.effectivePrice
+          : Number(invItem?.salesPrice ?? invItem?.price ?? matched.salesPrice ?? 0);
+        const availableStock = Number(invItem?.quantity ?? matched.currentStock ?? 0);
+
+        return {
+          ...matched,
+          inventoryItem: invItem || null,
+          salesPrice: effectivePrice,
+          price: effectivePrice,
+          originalSalesPrice: pricing.valid
+            ? pricing.originalPrice
+            : Number(invItem?.originalSalesPrice ?? invItem?.salesPrice ?? invItem?.price ?? matched.salesPrice ?? 0),
+          discountValue: pricing.valid && pricing.hasDiscount ? pricing.discountValue : 0,
+          discountType: pricing.valid && pricing.hasDiscount ? pricing.discountType : "percent",
+          discountAmount: pricing.valid && pricing.hasDiscount ? pricing.discountAmount : 0,
+          availableStock,
+          qty: availableStock > 0 ? Math.min(Math.max(1, Number(matched.qty) || 1), availableStock) : 1,
+        };
+      });
+
+      setPhotoPredictedItems(enrichedItems);
+      setPhotoUnmatchedCount(result.unmatchedCount || 0);
+      setPhotoProductScanningLoading(false);
+      setPhotoPredictedModalVisible(true);
+      ScanBeep?.beep?.();
+    } catch (err) {
+      console.log("[SalesPhotoScan] Error:", err);
+      setPhotoProductScanningLoading(false);
+      Alert.alert("Scan Error", err?.message || "Failed to identify products from photo.");
+    }
+  };
+
+  const updatePhotoPredictedItem = (index, field, value) => {
+    setPhotoPredictedItems((prev) => {
+      const updated = [...prev];
+      if (updated[index]) {
+        updated[index] = { ...updated[index], [field]: value };
+      }
+      return updated;
+    });
+  };
+
+  const deletePhotoPredictedItem = (index) => {
+    setPhotoPredictedItems((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleConfirmPhotoPredictedItems = async () => {
+    if (!photoPredictedItems || photoPredictedItems.length === 0) {
+      setPhotoPredictedModalVisible(false);
+      return;
+    }
+
+    const inStockItems = [];
+    const outOfStockNames = [];
+
+    photoPredictedItems.forEach((pred) => {
+      const liveInv = inventory.find(
+        (i) => (pred.id && i.id === pred.id) || (pred.barcode && i.barcode === pred.barcode)
+      ) || pred.inventoryItem;
+      const available = Number(liveInv?.quantity ?? pred.availableStock ?? 0);
+      if (available <= 0) {
+        outOfStockNames.push(pred.name);
+        return;
+      }
+      const requestedQty = Math.max(1, Number(pred.qty) || 1);
+      const allowedQty = Math.min(requestedQty, available);
+      inStockItems.push({ pred, liveInv, allowedQty, available });
+    });
+
+    if (inStockItems.length === 0) {
+      Alert.alert("Out of Stock", "All predicted items are currently out of stock.");
+      return;
+    }
+
+    let updatedBill = [...bill];
+    const user = auth?.currentUser;
+
+    for (const { pred, liveInv, allowedQty, available } of inStockItems) {
+      const itemId = liveInv?.id || pred.id || pred.barcode;
+      const itemBarcode = liveInv?.barcode || pred.barcode;
+      const existIndex = updatedBill.findIndex(
+        (i) => (i.id && i.id === itemId) || (itemBarcode && i.barcode === itemBarcode)
+      );
+
+      const finalPrice = Math.max(0, Number(pred.salesPrice ?? pred.price ?? 0));
+
+      if (existIndex >= 0) {
+        updatedBill[existIndex] = {
+          ...updatedBill[existIndex],
+          qty: (Number(updatedBill[existIndex].qty) || 0) + allowedQty,
+          price: finalPrice,
+          salesPrice: finalPrice,
+        };
+      } else {
+        updatedBill.push({
+          ...(liveInv || {}),
+          id: itemId,
+          barcode: itemBarcode,
+          name: liveInv?.itemName || liveInv?.name || pred.name,
+          itemName: liveInv?.itemName || liveInv?.name || pred.name,
+          brand: liveInv?.brand || pred.brand || "",
+          image: liveInv?.image || pred.image || "",
+          qty: allowedQty,
+          price: finalPrice,
+          salesPrice: finalPrice,
+          originalSalesPrice: pred.originalSalesPrice ?? finalPrice,
+          discountValue: pred.discountValue || 0,
+          discountType: pred.discountType || "percent",
+          discountAmount: pred.discountAmount || 0,
+          purchasePrice: Number(liveInv?.purchasePrice ?? pred.purchasePrice ?? 0),
+          taxPercent: liveInv?.taxPercent || gstPercentage || 0,
+        });
+      }
+
+      if (user?.uid && liveInv?.id && liveInv.id.length > 10) {
+        try {
+          await updateDoc(doc(db, "users", user.uid, inventoryCollection, liveInv.id), {
+            quantity: Math.max(0, available - allowedQty),
+          });
+        } catch (err) {
+          console.log("Failed to update inventory quantity in photo scan:", err);
+        }
+      }
+    }
+
+    setBill(updatedBill);
+    await syncToCloudCart(updatedBill);
+
+    setPhotoPredictedModalVisible(false);
+    setPhotoPredictedItems([]);
+    setPhotoUnmatchedCount(0);
+    setShowScanToast(true);
+    setTimeout(() => setShowScanToast(false), 1500);
+    focusGunScanner();
+
+    if (outOfStockNames.length > 0) {
+      Alert.alert(
+        "Out of Stock Notice",
+        `Skipped out-of-stock item(s): ${outOfStockNames.join(", ")}`
+      );
+    }
+  };
+
   const filteredInventory = inventory.filter(i => matchProductSearch(i, search));
+
+  const cameraHeight = isLandscape
+    ? Math.min(340, Math.max(115, Math.round(height * (isPosSplit ? 0.45 : 0.36))))
+    : Math.min(250, Math.max(148, Math.round(height * 0.26)));
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]}>
@@ -1273,8 +1561,15 @@ function RetailSalesScreen({ navigation, route }) {
       </View>
 
       {/* TOP HEADER */}
-      <View style={[styles.topWhiteHeader, { backgroundColor: theme.card, borderBottomColor: darkMode ? '#334155' : '#e2e8f0' }]}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
+      <View
+        style={[
+          styles.topWhiteHeader,
+          isShortLandscape && { paddingTop: 6, paddingBottom: 6 },
+          isCompact && { paddingHorizontal: 10 },
+          { backgroundColor: theme.card, borderBottomColor: darkMode ? '#334155' : '#e2e8f0' },
+        ]}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, marginRight: 8 }}>
           <TouchableOpacity 
             focusable={false}
             onPress={() => {
@@ -1284,24 +1579,32 @@ function RetailSalesScreen({ navigation, route }) {
                 navigation.navigate("Dashboard");
               }
             }}
-            style={[styles.headerBackBtn, { backgroundColor: darkMode ? '#1e293b' : '#f1f5f9' }]}
+            style={[styles.headerBackBtn, isCompact && { width: 34, height: 34, marginRight: 6 }, { backgroundColor: darkMode ? '#1e293b' : '#f1f5f9' }]}
             activeOpacity={0.7}
           >
-            <Icon name="arrow-left" size={22} color={theme.text} />
+            <Icon name="arrow-left" size={isCompact ? 20 : 22} color={theme.text} />
           </TouchableOpacity>
-          <View style={[styles.shopBadge, { backgroundColor: darkMode ? '#1e293b' : '#eef2ff' }]}>
-            <Icon name="storefront" size={20} color="#16a34a" />
-            <Text style={[styles.shopNameText, { color: darkMode ? '#f8fafc' : '#6366f1' }]} numberOfLines={1}>{shopName}</Text>
+          <View style={[styles.shopBadge, { maxWidth: undefined, flexShrink: 1, minWidth: 0, backgroundColor: darkMode ? '#1e293b' : '#eef2ff' }]}>
+            <Icon name="storefront" size={isCompact ? 17 : 20} color="#16a34a" />
+            <Text style={[styles.shopNameText, isCompact && { fontSize: 13 }, { flexShrink: 1, color: darkMode ? '#f8fafc' : '#6366f1' }]} numberOfLines={1}>{shopName}</Text>
           </View>
         </View>
 
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <TouchableOpacity 
             focusable={false}
-            style={[styles.headerIconBtn, { backgroundColor: darkMode ? '#1e293b' : '#f1f5f9' }]} 
+            style={[styles.headerIconBtn, isCompact && { padding: 6, marginRight: 4 }, { backgroundColor: '#dcfce7', marginRight: 8 }]} 
+            onPress={() => navigation.navigate("ShopBilling")}
+            activeOpacity={0.7}
+          >
+            <Icon name="cash-register" size={isCompact ? 18 : 20} color="#16a34a" />
+          </TouchableOpacity>
+          <TouchableOpacity 
+            focusable={false}
+            style={[styles.headerIconBtn, isCompact && { padding: 6 }, { backgroundColor: darkMode ? '#1e293b' : '#f1f5f9' }]} 
             onPress={() => setShowResumeModal(true)}
           >
-            <Icon name="pause-circle" size={22} color="#d97706" />
+            <Icon name="pause-circle" size={isCompact ? 20 : 22} color="#d97706" />
             {heldOrders.length > 0 && (
               <View style={styles.badgeContainer}>
                 <Text style={styles.badgeText}>{heldOrders.length}</Text>
@@ -1310,10 +1613,10 @@ function RetailSalesScreen({ navigation, route }) {
           </TouchableOpacity>
           <TouchableOpacity 
             focusable={false}
-            style={styles.headerIconBtn} 
+            style={[styles.headerIconBtn, isCompact && { padding: 6 }]} 
             onPress={() => navigation.navigate("SalesHistory")}
           >
-            <Icon name="history" size={22} color="#6366f1" />
+            <Icon name="history" size={isCompact ? 20 : 22} color="#6366f1" />
           </TouchableOpacity>
         </View>
       </View>
@@ -1322,8 +1625,20 @@ function RetailSalesScreen({ navigation, route }) {
       <View style={[styles.mainLayout, isLandscape && styles.landscapeMainLayout]}>
 
         {/* LEFT AREA: CAMERA & SEARCH */}
-        <View style={[styles.leftSection, isLandscape && styles.landscapeLeftSection]}>
-          <View style={[styles.cameraOuterWrapper, isLandscape && styles.landscapeCameraWrapper, { backgroundColor: theme.background }]}>
+        <View
+          style={[
+            styles.leftSection,
+            isLandscape && styles.landscapeLeftSection,
+            isPosSplit && { flex: 0.44 },
+          ]}
+        >
+          <View
+            style={[
+              styles.cameraOuterWrapper,
+              isLandscape && styles.landscapeCameraWrapper,
+              { height: cameraHeight, backgroundColor: theme.background },
+            ]}
+          >
             <View style={styles.cameraFrameContainer}>
               {device && hasPermission && isCameraActive ? (
                 <Camera
@@ -1335,38 +1650,42 @@ function RetailSalesScreen({ navigation, route }) {
                   onError={(error) => console.log("Camera runtime error:", error)}
                 />
               ) : (
-                <View style={[StyleSheet.absoluteFill, { backgroundColor: "#0f172a", justifyContent: "center", alignItems: "center" }]}>
-                  <Icon name={!hasPermission ? "camera-off" : "camera-outline"} size={40} color="#64748b" />
-                  <Text style={{ color: "#94a3b8", fontSize: 12, marginTop: 8 }}>
-                    {!hasPermission ? "Camera permission required" : "Camera paused"}
+                <View style={[StyleSheet.absoluteFill, { backgroundColor: "#0f172a", justifyContent: "center", alignItems: "center", paddingHorizontal: 24 }]}>
+                  <Icon name={salesScannerLocked ? "lock" : (!hasPermission ? "camera-off" : "camera-outline")} size={40} color={salesScannerLocked ? "#f59e0b" : "#64748b"} />
+                  <Text style={{ color: "#94a3b8", fontSize: 12, marginTop: 8, textAlign: "center" }}>
+                    {salesScannerLocked
+                      ? `Sales scanner locked on ${normalizedPlan} plan.\nAdd items manually using + or search.`
+                      : (!hasPermission ? "Camera permission required" : "Camera paused")}
                   </Text>
                 </View>
               )}
-              <View style={styles.overlay}>
-                <View style={styles.cameraControlRow}>
-                  <TouchableOpacity focusable={false} style={styles.actionCircleBtn} onPress={() => setTorch(prev => prev === "on" ? "off" : "on")}>
-                    <Icon name={torch === "on" ? "flash" : "flash-off"} size={22} color="#fff" />
-                  </TouchableOpacity>
-                  <TouchableOpacity focusable={false} style={styles.actionCircleBtn} onPress={() => setCameraPosition(prev => prev === "back" ? "front" : "back")}>
-                    <Icon name="camera-flip" size={22} color="#fff" />
-                  </TouchableOpacity>
-                </View>
+              {!salesScannerLocked && (
+                <View style={styles.overlay}>
+                  <View style={styles.cameraControlRow}>
+                    <TouchableOpacity focusable={false} style={styles.actionCircleBtn} onPress={() => setTorch(prev => prev === "on" ? "off" : "on")}>
+                      <Icon name={torch === "on" ? "flash" : "flash-off"} size={22} color="#fff" />
+                    </TouchableOpacity>
+                    <TouchableOpacity focusable={false} style={styles.actionCircleBtn} onPress={() => setCameraPosition(prev => prev === "back" ? "front" : "back")}>
+                      <Icon name="camera-flip" size={22} color="#fff" />
+                    </TouchableOpacity>
+                  </View>
 
-                <View style={styles.scanRow}>
-                  <View style={[styles.salesScanBox, isLandscape && styles.tabletSalesScanBox]}>
-                    <View style={[styles.corner, styles.topLeft]} />
-                    <View style={[styles.corner, styles.topRight]} />
-                    <View style={[styles.corner, styles.bottomLeft]} />
-                    <View style={[styles.corner, styles.bottomRight]} />
-                    <Text style={styles.scanText}>Camera / Gun Scanner Active</Text>
-                    <Text style={{ color: "rgba(255,255,255,0.7)", fontSize: 11, marginTop: 2 }}>Scan using Camera or Helett Scanner</Text>
+                  <View style={styles.scanRow}>
+                    <View style={[styles.salesScanBox, isLandscape && styles.tabletSalesScanBox]}>
+                      <View style={[styles.corner, styles.topLeft]} />
+                      <View style={[styles.corner, styles.topRight]} />
+                      <View style={[styles.corner, styles.bottomLeft]} />
+                      <View style={[styles.corner, styles.bottomRight]} />
+                      <Text style={styles.scanText}>Camera / Gun Scanner Active</Text>
+                      <Text style={{ color: "rgba(255,255,255,0.7)", fontSize: 11, marginTop: 2 }}>Scan using Camera or Helett Scanner</Text>
 
-                    <View style={{ backgroundColor: currentMode === "global" ? "#16a34a" : "#6366f1", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, marginTop: 8 }}>
-                      <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 10 }}>{currentMode.toUpperCase()} MODE</Text>
+                      <View style={{ backgroundColor: currentMode === "global" ? "#16a34a" : "#6366f1", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, marginTop: 8 }}>
+                        <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 10 }}>{currentMode.toUpperCase()} MODE</Text>
+                      </View>
                     </View>
                   </View>
                 </View>
-              </View>
+              )}
             </View>
           </View>
 
@@ -1391,10 +1710,28 @@ function RetailSalesScreen({ navigation, route }) {
                 height: 44
               }}
             />
+            {/* 📸 ARRANGED INVENTORY PRODUCTS PHOTO PREDICT BUTTON */}
+            <TouchableOpacity
+              focusable={false}
+              activeOpacity={0.7}
+              onPress={handleOpenProductPhotoScanOptions}
+              accessibilityLabel="Scan arranged inventory products photo"
+              style={{
+                width: 44,
+                height: 44,
+                backgroundColor: "#10b981",
+                borderRadius: 12,
+                justifyContent: "center",
+                alignItems: "center",
+                marginLeft: 8,
+              }}
+            >
+              <Icon name="camera-enhance" size={22} color="#fff" />
+            </TouchableOpacity>
             <TouchableOpacity
               focusable={false}
               onPress={() => { setSearch(""); setManualName(""); setManualPrice(""); setManualQty("1"); setSelectedCategory(""); setModalVisible(true); }}
-              style={{ width: 44, height: 44, backgroundColor: "#6366f1", borderRadius: 12, justifyContent: "center", alignItems: "center", marginLeft: 10 }}
+              style={{ width: 44, height: 44, backgroundColor: "#6366f1", borderRadius: 12, justifyContent: "center", alignItems: "center", marginLeft: 8 }}
             >
               <Text style={{ color: "#fff", fontSize: 26, fontWeight: "bold" }}>+</Text>
             </TouchableOpacity>
@@ -1402,8 +1739,8 @@ function RetailSalesScreen({ navigation, route }) {
         </View>
 
         {/* RIGHT AREA: SCANNED ITEMS & CHECKOUT */}
-        {!showReview && (
-          <View style={[styles.bottomWhiteContainer, isLandscape && styles.landscapeRightSection, { backgroundColor: theme.card }]}>
+        {(!showReview || isLandscape) && (
+          <View style={[styles.bottomWhiteContainer, isLandscape && styles.landscapeRightSection, isPosSplit && { flex: 0.56 }, { backgroundColor: theme.card }]}>
             <Text style={[styles.title, { color: theme.text }]}>Scanned Items</Text>
             <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false}>
               {search.trim().length > 0 ? (
@@ -1444,10 +1781,10 @@ function RetailSalesScreen({ navigation, route }) {
                         <Text style={styles.qtyText}>{i.qty}</Text>
                         <TouchableOpacity focusable={false} style={styles.qtyBtn} onPress={() => addToBill(i)}><Text style={styles.qtyBtnText}>+</Text></TouchableOpacity>
                       </View>
-                      <TouchableOpacity focusable={false} onPress={() => setMenuItem(menuItem === itemIdentifier ? null : itemIdentifier)} style={{ paddingHorizontal: 10, paddingVertical: 4 }}>
+                      <TouchableOpacity focusable={false} onPress={() => setMenuItem(menuItem === itemIdentifier ? null : itemIdentifier)} style={{ paddingHorizontal: isCompact ? 5 : 10, paddingVertical: 4 }}>
                         <Text style={{ fontSize: 20, color: "#64748b", fontWeight: "bold" }}>⋮</Text>
                       </TouchableOpacity>
-                      <Text style={styles.amountText}>₹{(itemPrice * i.qty).toFixed(2)}</Text>
+                      <Text style={[styles.amountText, isCompact && { width: "auto", minWidth: 58 }]}>₹{(itemPrice * i.qty).toFixed(2)}</Text>
                       {menuItem === itemIdentifier && (
                         <View style={styles.popoverMenu}>
                           <TouchableOpacity focusable={false} onPress={() => { setMenuItem(null); removeItem(i); }} style={{ padding: 10 }}>
@@ -1483,65 +1820,92 @@ function RetailSalesScreen({ navigation, route }) {
 
       {/* REVIEW / CHECKOUT PANEL */}
       {showReview && (
-        <View style={styles.checkoutContainer}>
-          <Text style={styles.title}>Checkout</Text>
-          <TextInput placeholder="Shop Name" placeholderTextColor="#64748b" value={shopName} onChangeText={setShopName} style={{ backgroundColor: "#e5e7eb", padding: 10, borderRadius: 10, marginBottom: 8, color: '#000' }} />
-          <ScrollView style={{ maxHeight: 120 }}>
-            {bill.map((i, idx) => (
-              <View key={i.barcode || i.id || idx} style={styles.reviewRow}>
-                <Text style={{ color: "#000" }}>{i.qty} x {i.itemName || i.name}</Text>
-                <Text style={{ color: "#000", fontWeight: "bold" }}>₹{(i.salesPrice || i.price || 0) * i.qty}</Text>
-              </View>
-            ))}
-          </ScrollView>
-          <Text style={styles.total}>₹ {total}</Text>
-
-          <View style={{ flexDirection: "row", justifyContent: "space-around", marginVertical: 8 }}>
-            <TouchableOpacity
-              focusable={false}
-              disabled={!cashEnabled}
-              onPress={() => setPaymentMode("CASH")}
-              style={[styles.payModeBtnStyle, paymentMode === "CASH" && styles.payModeBtnActive, !cashEnabled && styles.payModeBtnDisabled]}
-            >
-              <Text style={[styles.payModeText, paymentMode === "CASH" && { color: "#fff" }, !cashEnabled && { color: "#9ca3af" }]}>CASH</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              focusable={false}
-              disabled={!upiEnabled}
-              onPress={() => { if (upiEnabled) { initiateUpiPayment(); } }}
-              style={[styles.payModeBtnStyle, paymentMode === "UPI" && styles.payModeBtnActive, !upiEnabled && styles.payModeBtnDisabled]}
-            >
-              <Text style={[styles.payModeText, paymentMode === "UPI" && { color: "#fff" }, !upiEnabled && { color: "#9ca3af" }]}>UPI</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              focusable={false}
-              disabled={!razorpayEnabled}
-              onPress={() => { if (razorpayEnabled) { setPaymentMode("RAZORPAY"); handleRazorpayPayment(); } }}
-              style={[styles.payModeBtnStyle, paymentMode === "RAZORPAY" && styles.payModeBtnActive, !razorpayEnabled && styles.payModeBtnDisabled]}
-            >
-              <Text style={[styles.payModeText, paymentMode === "RAZORPAY" && { color: "#fff" }, !razorpayEnabled && { color: "#9ca3af" }]}>RAZORPAY</Text>
-            </TouchableOpacity>
-          </View>
-
-          <TouchableOpacity
-            focusable={false}
-            style={{ backgroundColor: "#16a34a", padding: 12, borderRadius: 12, alignItems: "center", marginTop: 10 }}
-            onPress={async () => {
-              if (bill.length === 0) return;
-              await finalizeOrder(paymentMode);
-            }}
+        <View
+          style={[
+            styles.checkoutBackdrop,
+            !(isTablet || isLandscape) && { justifyContent: "flex-end" },
+          ]}
+        >
+          <View
+            style={[
+              styles.checkoutContainer,
+              (isTablet || isLandscape) && {
+                position: "relative",
+                maxWidth: modalMaxWidth || 540,
+                width: "92%",
+                height: "auto",
+                maxHeight: "90%",
+                borderRadius: 24,
+              },
+              { backgroundColor: theme.card },
+            ]}
           >
-            <Text style={{ color: "#fff", fontWeight: "600", fontSize: 16 }}>Complete Payment & Receipt</Text>
-          </TouchableOpacity>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <Text style={[styles.title, { color: theme.text, marginBottom: 0 }]}>Checkout</Text>
+                <TouchableOpacity focusable={false} onPress={() => { setShowReview(false); setIsActive(true); }} style={{ padding: 4 }}>
+                  <Icon name="close" size={22} color="#64748b" />
+                </TouchableOpacity>
+              </View>
+              <TextInput placeholder="Shop Name" placeholderTextColor="#64748b" value={shopName} onChangeText={setShopName} style={{ backgroundColor: "#e5e7eb", padding: 10, borderRadius: 10, marginBottom: 8, color: '#000' }} />
+              <ScrollView style={{ maxHeight: 140 }}>
+                {bill.map((i, idx) => (
+                  <View key={i.barcode || i.id || idx} style={styles.reviewRow}>
+                    <Text style={{ color: theme.text, flex: 1, marginRight: 8 }} numberOfLines={1}>{i.qty} x {i.itemName || i.name}</Text>
+                    <Text style={{ color: theme.text, fontWeight: "bold" }}>₹{(i.salesPrice || i.price || 0) * i.qty}</Text>
+                  </View>
+                ))}
+              </ScrollView>
+              <Text style={styles.total}>₹ {total}</Text>
+
+              <View style={{ flexDirection: "row", justifyContent: "space-around", gap: 8, marginVertical: 8 }}>
+                <TouchableOpacity
+                  focusable={false}
+                  disabled={!cashEnabled}
+                  onPress={() => setPaymentMode("CASH")}
+                  style={[styles.payModeBtnStyle, { flex: 1, minWidth: 0 }, paymentMode === "CASH" && styles.payModeBtnActive, !cashEnabled && styles.payModeBtnDisabled]}
+                >
+                  <Text style={[styles.payModeText, paymentMode === "CASH" && { color: "#fff" }, !cashEnabled && { color: "#9ca3af" }]}>CASH</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  focusable={false}
+                  disabled={!upiEnabled}
+                  onPress={() => { if (upiEnabled) { initiateUpiPayment(); } }}
+                  style={[styles.payModeBtnStyle, { flex: 1, minWidth: 0 }, paymentMode === "UPI" && styles.payModeBtnActive, !upiEnabled && styles.payModeBtnDisabled]}
+                >
+                  <Text style={[styles.payModeText, paymentMode === "UPI" && { color: "#fff" }, !upiEnabled && { color: "#9ca3af" }]}>UPI</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  focusable={false}
+                  disabled={!razorpayEnabled}
+                  onPress={() => { if (razorpayEnabled) { setPaymentMode("RAZORPAY"); handleRazorpayPayment(); } }}
+                  style={[styles.payModeBtnStyle, { flex: 1, minWidth: 0 }, paymentMode === "RAZORPAY" && styles.payModeBtnActive, !razorpayEnabled && styles.payModeBtnDisabled]}
+                >
+                  <Text style={[styles.payModeText, paymentMode === "RAZORPAY" && { color: "#fff" }, !razorpayEnabled && { color: "#9ca3af" }]}>RAZORPAY</Text>
+                </TouchableOpacity>
+              </View>
+
+              <TouchableOpacity
+                focusable={false}
+                style={{ backgroundColor: "#16a34a", padding: 12, borderRadius: 12, alignItems: "center", marginTop: 10 }}
+                onPress={async () => {
+                  if (bill.length === 0) return;
+                  await finalizeOrder(paymentMode);
+                }}
+              >
+                <Text style={{ color: "#fff", fontWeight: "600", fontSize: 16 }}>Complete Payment & Receipt</Text>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
         </View>
       )}
 
       {/* MANUAL ADD MODAL */}
       <Modal visible={modalVisible} transparent animationType="slide">
-        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" }}>
-          <View style={{ width: "100%", height: "85%", backgroundColor: theme.card, borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 20, elevation: 20 }}>
+        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: (isTablet || isLandscape) ? "center" : "flex-end", alignItems: "center", padding: (isTablet || isLandscape) ? 20 : 0 }}>
+          <View style={{ width: "100%", maxWidth: (isTablet || isLandscape) ? 620 : undefined, height: (isTablet || isLandscape) ? "88%" : "85%", backgroundColor: theme.card, borderTopLeftRadius: 28, borderTopRightRadius: 28, borderRadius: (isTablet || isLandscape) ? 24 : 0, padding: 20, elevation: 20 }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 15 }}>
               <Text style={{ fontSize: 20, fontWeight: "bold", color: theme.text }}>Select Products ({currentMode.toUpperCase()})</Text>
               <TouchableOpacity focusable={false} onPress={() => { setModalVisible(false); focusGunScanner(); }} style={{ padding: 4 }}>
@@ -1629,6 +1993,276 @@ function RetailSalesScreen({ navigation, route }) {
             >
               <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 16 }}>Done ({bill.length} items added)</Text>
             </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📸 PRODUCT PHOTO SCANNING LOADER MODAL */}
+      <Modal visible={photoProductScanningLoading} transparent animationType="fade">
+        <View style={{ flex: 1, backgroundColor: "rgba(15, 23, 42, 0.75)", justifyContent: "center", alignItems: "center", padding: 24 }}>
+          <View style={{ backgroundColor: darkMode ? "#1e293b" : "#ffffff", padding: 24, borderRadius: 20, alignItems: "center", width: "85%", maxWidth: 340 }}>
+            <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: "#d1fae5", justifyContent: "center", alignItems: "center", marginBottom: 16 }}>
+              <Icon name="camera-enhance" size={32} color="#059669" />
+            </View>
+            <ActivityIndicator size="large" color="#059669" style={{ marginBottom: 12 }} />
+            <Text style={{ fontSize: 16, fontWeight: "800", color: darkMode ? "#ffffff" : "#0f172a", textAlign: "center" }}>
+              Identifying Inventory Products
+            </Text>
+            <Text style={{ fontSize: 12, color: "#64748b", textAlign: "center", marginTop: 6, lineHeight: 18 }}>
+              {photoProductScanStatusText || "Matching products in your photo with your stored inventory details..."}
+            </Text>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📦 PREDICTED INVENTORY PRODUCTS REVIEW & ADD TO BILL MODAL */}
+      <Modal
+        visible={photoPredictedModalVisible}
+        transparent={true}
+        animationType="slide"
+        onRequestClose={() => {
+          setPhotoPredictedModalVisible(false);
+          focusGunScanner();
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.65)", justifyContent: "flex-end" }}>
+          <View
+            style={{
+              backgroundColor: darkMode ? "#1e293b" : "#ffffff",
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              padding: 18,
+              maxHeight: "92%",
+            }}
+          >
+            {/* Header */}
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", flex: 1, marginRight: 8 }}>
+                <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: "#d1fae5", justifyContent: "center", alignItems: "center", marginRight: 10 }}>
+                  <Icon name="package-variant" size={22} color="#059669" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 17, fontWeight: "800", color: theme.text }}>
+                    Predicted Products ({photoPredictedItems.length})
+                  </Text>
+                  <Text style={{ fontSize: 11, color: "#64748b" }}>
+                    Details loaded from inventory • Set qty &amp; add to bill
+                  </Text>
+                </View>
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  setPhotoPredictedModalVisible(false);
+                  focusGunScanner();
+                }}
+                style={{ padding: 6 }}
+              >
+                <Icon name="close" size={22} color={darkMode ? "#94a3b8" : "#64748b"} />
+              </TouchableOpacity>
+            </View>
+
+            {photoUnmatchedCount > 0 && (
+              <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: darkMode ? "#451a03" : "#fef3c7", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 10 }}>
+                <Icon name="information-outline" size={16} color="#d97706" style={{ marginRight: 6 }} />
+                <Text style={{ flex: 1, fontSize: 11, color: darkMode ? "#fde68a" : "#92400e", fontWeight: "600" }}>
+                  {photoUnmatchedCount} item(s) in the photo did not match your stored inventory.
+                </Text>
+              </View>
+            )}
+
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: height * 0.52 }}
+            >
+              {photoPredictedItems.length === 0 ? (
+                <View style={{ padding: 30, alignItems: "center" }}>
+                  <Icon name="package-variant-closed-remove" size={40} color="#94a3b8" />
+                  <Text style={{ color: "#64748b", marginTop: 8, fontWeight: "600" }}>No predicted items in list</Text>
+                </View>
+              ) : (
+                photoPredictedItems.map((item, index) => {
+                  const unitPrice = Number(item.salesPrice ?? item.price ?? 0);
+                  const lineTotal = (unitPrice * (Number(item.qty) || 1)).toFixed(2);
+                  const isOutOfStock = Number(item.availableStock ?? 0) <= 0;
+                  return (
+                    <View
+                      key={item.id || item.barcode || index}
+                      style={{
+                        backgroundColor: darkMode ? "#0f172a" : "#f8fafc",
+                        borderWidth: 1,
+                        borderColor: isOutOfStock ? "#ef4444" : (darkMode ? "#334155" : "#e2e8f0"),
+                        borderRadius: 12,
+                        padding: 10,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 8 }}>
+                        {item.image ? (
+                          <Image
+                            source={{ uri: item.image }}
+                            style={{ width: 42, height: 42, borderRadius: 8, marginRight: 10, backgroundColor: "#fff" }}
+                            resizeMode="contain"
+                          />
+                        ) : (
+                          <View style={{ width: 42, height: 42, borderRadius: 8, backgroundColor: darkMode ? "#1e293b" : "#e2e8f0", justifyContent: "center", alignItems: "center", marginRight: 10 }}>
+                            <Icon name="tag-outline" size={20} color="#059669" />
+                          </View>
+                        )}
+
+                        <View style={{ flex: 1, marginRight: 6 }}>
+                          <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "800", color: theme.text }}>
+                            {item.name}
+                          </Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2 }}>
+                            {item.brand ? (
+                              <Text style={{ fontSize: 11, fontWeight: "700", color: "#6366f1" }}>{item.brand}</Text>
+                            ) : null}
+                            {(item.size || item.subName) ? (
+                              <Text style={{ fontSize: 11, color: "#64748b" }}>• {item.size || item.subName}</Text>
+                            ) : null}
+                            <Text style={{ fontSize: 10, fontWeight: isOutOfStock ? "700" : "500", color: isOutOfStock ? "#ef4444" : "#64748b" }}>
+                              • {isOutOfStock ? "Out of stock" : `Stock: ${item.availableStock ?? 0}`}
+                            </Text>
+                          </View>
+                        </View>
+
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => deletePhotoPredictedItem(index)}
+                          style={{ padding: 4 }}
+                        >
+                          <Icon name="trash-can-outline" size={18} color="#ef4444" />
+                        </TouchableOpacity>
+                      </View>
+
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        {/* Qty */}
+                        <View style={{ flex: 1.25, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>QTY ({item.unitType || "pcs"})</Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
+                            <TouchableOpacity
+                              onPress={() => updatePhotoPredictedItem(index, "qty", Math.max(1, Number(item.qty || 1) - 1))}
+                              style={{ width: 22, height: 22, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>-</Text>
+                            </TouchableOpacity>
+                            <TextInput
+                              keyboardType="numeric"
+                              value={item.qty === "" ? "" : String(item.qty ?? 1)}
+                              onChangeText={(val) => {
+                                if (val === "") {
+                                  updatePhotoPredictedItem(index, "qty", "");
+                                } else {
+                                  const parsed = parseInt(val.replace(/[^0-9]/g, ""), 10);
+                                  const maxAllowed = Number(item.availableStock || 0);
+                                  if (isNaN(parsed)) {
+                                    updatePhotoPredictedItem(index, "qty", "");
+                                  } else {
+                                    updatePhotoPredictedItem(index, "qty", maxAllowed > 0 ? Math.min(parsed, maxAllowed) : parsed);
+                                  }
+                                }
+                              }}
+                              onBlur={() => {
+                                if (!item.qty || Number(item.qty) < 1) {
+                                  updatePhotoPredictedItem(index, "qty", 1);
+                                }
+                              }}
+                              style={{ fontSize: 13, fontWeight: "800", color: theme.text, padding: 0, textAlign: "center", minWidth: 28 }}
+                            />
+                            <TouchableOpacity
+                              onPress={() => {
+                                const maxAllowed = Number(item.availableStock || 0);
+                                const nextQty = Number(item.qty || 0) + 1;
+                                updatePhotoPredictedItem(index, "qty", maxAllowed > 0 ? Math.min(nextQty, maxAllowed) : nextQty);
+                              }}
+                              style={{ width: 22, height: 22, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>+</Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+
+                        {/* Sales Price */}
+                        <View style={{ flex: 1.15, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>SALE PRICE (₹)</Text>
+                          <TextInput
+                            keyboardType="decimal-pad"
+                            value={String(item.salesPrice ?? "")}
+                            onChangeText={(val) => updatePhotoPredictedItem(index, "salesPrice", val)}
+                            placeholder="0"
+                            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                            style={{ fontSize: 13, fontWeight: "800", color: "#16a34a", padding: 0, marginTop: 2 }}
+                          />
+                        </View>
+
+                        {/* Total Line Amount */}
+                        <View style={{ flex: 0.95, alignItems: "flex-end", justifyContent: "center" }}>
+                          <Text style={{ fontSize: 9, color: "#64748b", fontWeight: "600" }}>TOTAL</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "800", color: theme.text, marginTop: 2 }}>
+                            ₹{lineTotal}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            {/* Bottom Summary & Actions */}
+            <View style={{ borderTopWidth: 1, borderTopColor: darkMode ? "#334155" : "#e2e8f0", paddingTop: 10, marginTop: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <Text style={{ fontSize: 13, color: "#64748b", fontWeight: "600" }}>
+                  Bill Subtotal ({photoPredictedItems.reduce((acc, c) => acc + (Number(c.qty) || 1), 0)} items):
+                </Text>
+                <Text style={{ fontSize: 17, fontWeight: "900", color: "#16a34a" }}>
+                  ₹{photoPredictedItems.reduce((sum, it) => sum + (Number(it.salesPrice ?? it.price ?? 0) * (Number(it.qty) || 1)), 0).toFixed(2)}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => {
+                    setPhotoPredictedModalVisible(false);
+                    focusGunScanner();
+                  }}
+                  style={{
+                    flex: 1,
+                    backgroundColor: darkMode ? "#334155" : "#f1f5f9",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: darkMode ? "#cbd5e1" : "#475569", fontWeight: "700", fontSize: 13 }}>
+                    Cancel
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  disabled={photoPredictedItems.length === 0}
+                  onPress={handleConfirmPhotoPredictedItems}
+                  style={{
+                    flex: 2,
+                    backgroundColor: photoPredictedItems.length === 0 ? "#94a3b8" : "#10b981",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                    flexDirection: "row",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Icon name="check-circle" size={18} color="#fff" style={{ marginRight: 6 }} />
+                  <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 14 }}>
+                    Add {photoPredictedItems.length} Items to Bill
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
           </View>
         </View>
       </Modal>
@@ -2136,9 +2770,9 @@ const styles = StyleSheet.create({
   cameraControlRow: { position: 'absolute', top: 10, right: 10, zIndex: 10, flexDirection: 'row' },
   actionCircleBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center', marginLeft: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
   overlay: { ...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center' },
-  scanRow: { flexDirection: "row", alignItems: "center", justifyContent: 'center', padding: 0,paddingTop:40, },
-  salesScanBox: { width: '80%', height: 140, justifyContent: "center", alignItems: "center", backgroundColor: 'transparent', borderRadius: 16, marginTop: 15 },
-  tabletSalesScanBox: { width: "90%", height: 105, marginTop: 10 },
+  scanRow: { flexDirection: "row", alignItems: "center", justifyContent: 'center', padding: 0 },
+  salesScanBox: { width: '80%', height: 132, justifyContent: "center", alignItems: "center", backgroundColor: 'transparent', borderRadius: 16, marginTop: 8 },
+  tabletSalesScanBox: { width: "90%", height: 105, marginTop: 4 },
   corner: { position: "absolute", width: 20, height: 20, borderColor: "#22c55e" },
   topLeft: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 8 },
   topRight: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 8 },
@@ -2150,10 +2784,11 @@ const styles = StyleSheet.create({
   searchRowContainer: { flexDirection: "row", alignItems: "center", paddingTop: 14, paddingBottom: 6, borderRadius: 12 },
 
   // Right: Scanned Items Box Width increased clearly to 1.48 (wide box)
-  bottomWhiteContainer: { flex: 1, backgroundColor: "#ffffff", borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 16, marginTop: 4, elevation: 12 },
+  bottomWhiteContainer: { flex: 1, backgroundColor: "#ffffff", borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 16, paddingBottom: Platform.OS === "android" ? 26 : 16, marginTop: 4, elevation: 12 },
   landscapeRightSection: { flex: 1.48, height: '100%', borderRadius: 22, marginTop: 0, elevation: 4, padding: 14 },
 
-  checkoutContainer: { position: "absolute", bottom: 0, width: "100%", height: "55%", backgroundColor: "#fff", borderTopLeftRadius: 35, borderTopRightRadius: 35, padding: 20, elevation: 12 },
+  checkoutBackdrop: { position: "absolute", top: 0, bottom: 0, left: 0, right: 0, backgroundColor: "rgba(15,23,42,0.55)", justifyContent: "center", alignItems: "center", zIndex: 500 },
+  checkoutContainer: { width: "100%", maxHeight: "82%", backgroundColor: "#fff", borderTopLeftRadius: 30, borderTopRightRadius: 30, padding: 20, elevation: 12 },
   title: { color: "#0f172a", fontSize: 17, marginBottom: 8, fontWeight: "700" },
   itemCard: { position: "relative", backgroundColor: "#f8fafc", borderRadius: 14, padding: 10, marginBottom: 6, flexDirection: "row", alignItems: "center", borderWidth: 1, borderColor: "#e2e8f0" },
   itemName: { fontSize: 14, fontWeight: "700", color: "#111827" },
@@ -2640,6 +3275,7 @@ const styles = StyleSheet.create({
 
 export default function SalesScreen(props) {
   const routeRest = Boolean(props.route?.params?.isRestaurant);
+  const routeMode = props.route?.params?.mode; // "billing" | "scan"
   const [isRestaurant, setIsRestaurant] = useState(routeRest);
   const [loading, setLoading] = useState(!routeRest);
 
@@ -2679,6 +3315,14 @@ export default function SalesScreen(props) {
 
   if (isRestaurant) {
     return <RestaurantSalesBilling {...props} />;
+  }
+
+  if (routeMode === "scan") {
+    return <RetailSalesScreen {...props} />;
+  }
+
+  if (routeMode === "billing") {
+    return <ShopSalesBilling {...props} />;
   }
 
   return <RetailSalesScreen {...props} />;

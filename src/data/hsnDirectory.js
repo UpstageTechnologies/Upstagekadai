@@ -461,7 +461,16 @@ export const HSN_DIRECTORY = [
     category: "Grocery / Sweeteners",
     chapter: "17",
     gstRate: "5%",
-    keywords: ["jaggery", "gur", "vellam", "nattu sakkarai", "country sugar", "palm jaggery", "karupatti", "brown sugar"],
+    keywords: ["jaggery", "gur", "vellam", "nattu sakkarai", "country sugar", "palm jaggery", "karupatti", "karupati", "brown sugar"],
+    type: "goods"
+  },
+  {
+    hsnCode: "17049090",
+    description: "Sugar confectionery & traditional Indian sweets (Karupatti Mittai, Kadalai Mittai, Chikki, Halwa, Mithai, Candies)",
+    category: "Sweets & Confectionery / Traditional Sweets",
+    chapter: "17",
+    gstRate: "5%",
+    keywords: ["sweet", "sweets", "mithai", "mitai", "mittai", "karupatti mittai", "karupati mitai", "karupati mittai", "karupatti mitai", "kadalai mittai", "ellu mittai", "chikki", "peanut chikki", "palm jaggery sweet", "jaggery sweet", "vellam mittai", "halwa", "thirunelveli halwa", "laddu", "ladoo", "mysore pak", "gulab jamun", "barfi", "burfi", "peda", "jalebi", "rasgulla", "athirasam", "jangiri", "badusha", "kova", "palkova", "milk sweet", "indian sweet", "sweetmeat", "candy", "candies", "toffee", "lollipop", "kamarkattu", "soan papdi", "boondi"],
     type: "goods"
   },
   {
@@ -948,6 +957,288 @@ export const HSN_DIRECTORY = [
     chapter: "30",
     gstRate: "12%",
     keywords: ["band-aid", "bandage", "plaster", "adhesive tape", "first aid", "dressing"],
+    type: "goods"
+  },
+
+  // ==========================================
+  // FRUITS, VEGETABLES, DRY FRUITS & POULTRY
+  // ==========================================
+  {
+    hsnCode: "08081000",
+    description: "Apples, fresh",
+    category: "Fruits / Fresh Fruits",
+    chapter: "08",
+    gstRate: "0%",
+    keywords: ["apple", "apples", "shimla apple", "fresh apple", "fruit"],
+    type: "goods"
+  },
+  {
+    hsnCode: "08039010",
+    description: "Bananas, including plantains, fresh or dried",
+    category: "Fruits / Fresh Fruits",
+    chapter: "08",
+    gstRate: "0%",
+    keywords: ["banana", "bananas", "vazhaipazham", "kela", "plantain", "fruit"],
+    type: "goods"
+  },
+  {
+    hsnCode: "08045020",
+    description: "Mangoes, guavas and mangosteens, fresh",
+    category: "Fruits / Fresh Fruits",
+    chapter: "08",
+    gstRate: "0%",
+    keywords: ["mango", "mangoes", "maambazham", "aam", "guava", "koyya", "fruit", "orange", "lemon", "grapes", "watermelon", "papaya", "pomegranate"],
+    type: "goods"
+  },
+  {
+    hsnCode: "08011910",
+    description: "Coconuts, fresh or dried (including tender coconut)",
+    category: "Grocery / Coconut & Dry Fruits",
+    chapter: "08",
+    gstRate: "0%",
+    keywords: ["coconut", "thengai", "nariyal", "tender coconut", "elaneer", "copra"],
+    type: "goods"
+  },
+  {
+    hsnCode: "07099990",
+    description: "Other fresh or chilled vegetables (Carrot, Beans, Brinjal, Okra, Drumstick, Greens)",
+    category: "Vegetables / Fresh",
+    chapter: "07",
+    gstRate: "0%",
+    keywords: ["vegetable", "vegetables", "carrot", "beans", "brinjal", "kathirikai", "okra", "ladies finger", "vendakkai", "drumstick", "murungakkai", "cabbage", "cauliflower", "spinach", "keerai", "curry leaves", "coriander leaves", "mint", "pudina", "ginger", "inji", "green chilli", "cucumber", "pumpkin", "beetroot"],
+    type: "goods"
+  },
+  {
+    hsnCode: "08013220",
+    description: "Cashew nuts, shelled (Whole / Split Kaju)",
+    category: "Grocery / Dry Fruits & Nuts",
+    chapter: "08",
+    gstRate: "5%",
+    keywords: ["cashew", "kaju", "mundhiri", "cashew nut", "dry fruit", "nuts"],
+    type: "goods"
+  },
+  {
+    hsnCode: "08021200",
+    description: "Almonds, Pistachios, Walnuts, Raisins & Dates (Dry fruits and nuts)",
+    category: "Grocery / Dry Fruits & Nuts",
+    chapter: "08",
+    gstRate: "12%",
+    keywords: ["almond", "badam", "pistachio", "pista", "walnut", "raisins", "kishmish", "dates", "perichampazham", "khajoor", "dry fruits", "mixed nuts"],
+    type: "goods"
+  },
+  {
+    hsnCode: "12024210",
+    description: "Groundnuts (Peanuts), shelled, whether or not broken",
+    category: "Grocery / Pulses & Nuts",
+    chapter: "12",
+    gstRate: "5%",
+    keywords: ["peanut", "peanuts", "groundnut", "verkadalai", "nilakadalai", "roasted peanut"],
+    type: "goods"
+  },
+  {
+    hsnCode: "04072100",
+    description: "Birds' eggs, in shell, fresh (Hen eggs / Country eggs)",
+    category: "Dairy & Poultry / Eggs",
+    chapter: "04",
+    gstRate: "0%",
+    keywords: ["egg", "eggs", "muttai", "anda", "country egg", "nattu muttai", "hen egg"],
+    type: "goods"
+  },
+  {
+    hsnCode: "02071400",
+    description: "Meat and edible offal of poultry (Fresh Chicken / Mutton)",
+    category: "Meat & Poultry / Fresh Meat",
+    chapter: "02",
+    gstRate: "0%",
+    keywords: ["chicken", "broiler chicken", "country chicken", "nattu kozhi", "mutton", "goat meat", "meat"],
+    type: "goods"
+  },
+  {
+    hsnCode: "03028990",
+    description: "Fish, fresh or chilled, and seafood",
+    category: "Seafood / Fresh Fish",
+    chapter: "03",
+    gstRate: "0%",
+    keywords: ["fish", "meen", "prawns", "eral", "crab", "nandu", "dry fish", "karuvadu", "seafood"],
+    type: "goods"
+  },
+
+  // ==========================================
+  // PACKAGED FOODS, DAIRY TREATS, HONEY & MIXES
+  // ==========================================
+  {
+    hsnCode: "21050000",
+    description: "Ice cream and other edible ice, whether or not containing cocoa (Kulfi, Cones, Tubs)",
+    category: "Dairy / Ice Cream",
+    chapter: "21",
+    gstRate: "18%",
+    keywords: ["ice cream", "kulfi", "cone", "cup ice cream", "arun ice cream", "amul ice cream", "kwality walls", "frozen dessert"],
+    type: "goods"
+  },
+  {
+    hsnCode: "20099000",
+    description: "Fruit juices and vegetable juices (Packaged juice, Milkshakes, Drinks)",
+    category: "Beverages / Juices",
+    chapter: "20",
+    gstRate: "12%",
+    keywords: ["juice", "fruit juice", "mango juice", "apple juice", "orange juice", "tropicana", "real juice", "milkshake", "badam milk", "rose milk", "drink"],
+    type: "goods"
+  },
+  {
+    hsnCode: "04090000",
+    description: "Natural honey",
+    category: "Grocery / Sweeteners & Honey",
+    chapter: "04",
+    gstRate: "0%",
+    keywords: ["honey", "then", "shahad", "dabur honey", "lion honey", "natural honey", "wild honey"],
+    type: "goods"
+  },
+  {
+    hsnCode: "20019000",
+    description: "Pickles, chutneys, sauces, jams and ketchups",
+    category: "Packaged Foods / Pickles & Sauces",
+    chapter: "20",
+    gstRate: "12%",
+    keywords: ["pickle", "oorugai", "achar", "mango pickle", "lemon pickle", "garlic pickle", "sauce", "tomato ketchup", "kissan", "jam", "mayonnaise", "vinegar", "soy sauce"],
+    type: "goods"
+  },
+  {
+    hsnCode: "19059040",
+    description: "Papad, Appalam, Vadam and Fryums",
+    category: "Packaged Foods / Papad & Fryums",
+    chapter: "19",
+    gstRate: "0%",
+    keywords: ["papad", "appalam", "lijjat", "vadam", "vathal", "fryums"],
+    type: "goods"
+  },
+  {
+    hsnCode: "21069050",
+    description: "Idli/Dosa batter, Podi and instant food mixes",
+    category: "Packaged Foods / Batter & Mixes",
+    chapter: "21",
+    gstRate: "5%",
+    keywords: ["idli batter", "dosa batter", "batter", "maavu", "idli podi", "paruppu podi", "gulab jamun mix", "payasam mix", "idiyappam"],
+    type: "goods"
+  },
+  {
+    hsnCode: "11041200",
+    description: "Oats, Cornflakes, Muesli and breakfast cereals",
+    category: "Packaged Foods / Breakfast Cereals",
+    chapter: "11",
+    gstRate: "18%",
+    keywords: ["oats", "quaker oats", "saffola oats", "cornflakes", "kelloggs", "muesli", "chocos", "breakfast cereal"],
+    type: "goods"
+  },
+  {
+    hsnCode: "09109919",
+    description: "Tamarind (fresh, dried or seedless)",
+    category: "Spices / Tamarind & Seasoning",
+    chapter: "09",
+    gstRate: "5%",
+    keywords: ["tamarind", "puli", "imli", "seedless tamarind"],
+    type: "goods"
+  },
+
+  // ==========================================
+  // POOJA, HOUSEHOLD, HYGIENE, BAGS, TOYS & GENERAL
+  // ==========================================
+  {
+    hsnCode: "29142120",
+    description: "Camphor (Pooja Karpooram)",
+    category: "Pooja / Camphor & Essentials",
+    chapter: "29",
+    gstRate: "18%",
+    keywords: ["camphor", "karpooram", "kapoor", "bheema camphor", "pooja", "kumkum", "vibhuti"],
+    type: "goods"
+  },
+  {
+    hsnCode: "34060010",
+    description: "Candles, tapers and the like",
+    category: "Household / Candles & Lamps",
+    chapter: "34",
+    gstRate: "12%",
+    keywords: ["candle", "candles", "meluguvarthi", "wax candle", "tea light", "diya"],
+    type: "goods"
+  },
+  {
+    hsnCode: "39249090",
+    description: "Plastic tableware, kitchenware, buckets, mugs and household articles",
+    category: "Household / Plasticware",
+    chapter: "39",
+    gstRate: "18%",
+    keywords: ["plastic", "bucket", "mug", "storage box", "water bottle", "tiffin box", "lunch box", "basket", "container", "tub", "dustbin", "hanger"],
+    type: "goods"
+  },
+  {
+    hsnCode: "96031000",
+    description: "Brooms, brushes, mops and scrubbers",
+    category: "Home Care / Cleaning Tools",
+    chapter: "96",
+    gstRate: "5%",
+    keywords: ["broom", "thudaipam", "jhadu", "mop", "scrubber", "scotch brite", "steel wool", "cleaning brush"],
+    type: "goods"
+  },
+  {
+    hsnCode: "48182000",
+    description: "Handkerchiefs, cleansing or facial tissues, paper towels and napkins",
+    category: "Home Care / Paper & Hygiene",
+    chapter: "48",
+    gstRate: "12%",
+    keywords: ["tissue", "tissue paper", "napkin", "paper napkin", "toilet paper", "kitchen towel"],
+    type: "goods"
+  },
+  {
+    hsnCode: "96190010",
+    description: "Sanitary towels (pads), tampons and baby diapers",
+    category: "Personal Care / Hygiene & Baby Care",
+    chapter: "96",
+    gstRate: "12%",
+    keywords: ["diaper", "diapers", "pampers", "mamy poko", "huggies", "sanitary pad", "sanitary napkin", "whisper", "stayfree", "sofy"],
+    type: "goods"
+  },
+  {
+    hsnCode: "42029200",
+    description: "Bags, backpacks, handbags, school bags, wallets and travel cases",
+    category: "Accessories / Bags & Luggage",
+    chapter: "42",
+    gstRate: "18%",
+    keywords: ["bag", "school bag", "backpack", "handbag", "carry bag", "wallet", "purse", "pouch", "travel bag", "luggage"],
+    type: "goods"
+  },
+  {
+    hsnCode: "95030090",
+    description: "Toys, dolls, puzzles, games and recreational articles",
+    category: "Toys & Games / Toys",
+    chapter: "95",
+    gstRate: "12%",
+    keywords: ["toy", "toys", "doll", "teddy", "puzzle", "ball", "cricket bat", "carrom", "board game", "gift"],
+    type: "goods"
+  },
+  {
+    hsnCode: "66019900",
+    description: "Umbrellas and sun umbrellas",
+    category: "Accessories / Rainwear",
+    chapter: "66",
+    gstRate: "12%",
+    keywords: ["umbrella", "kudai", "chhata", "raincoat"],
+    type: "goods"
+  },
+  {
+    hsnCode: "85437099",
+    description: "Other electrical and electronic apparatus & accessories",
+    category: "Electronics / Accessories",
+    chapter: "85",
+    gstRate: "18%",
+    keywords: ["electronic", "electrical", "appliance", "switch", "socket", "extension box", "fan", "mixer"],
+    type: "goods"
+  },
+  {
+    hsnCode: "39269099",
+    description: "General retail goods and miscellaneous manufactured articles",
+    category: "General / Retail Goods",
+    chapter: "39",
+    gstRate: "18%",
+    keywords: [],
     type: "goods"
   }
 ];

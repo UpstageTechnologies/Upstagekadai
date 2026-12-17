@@ -33,30 +33,41 @@ import { getSession } from "../utils/session";
 import { useTheme } from "../theme/ThemeContext";
 import Icon from "react-native-vector-icons/MaterialCommunityIcons";
 import NetInfo from "@react-native-community/netinfo";
+import { saveSellerFCMToken } from "../utils/fcmToken";
+import { displayNotification } from "../utils/notification/notifications";
+import { useResponsiveLayout } from "../utils/responsive";
 
 export default function Dashboard({ navigation }) {
   const { width, height } = useWindowDimensions();
-  const isTablet = Platform.isPad || width >= 768;
+  const {
+    isCompact,
+    isShortLandscape,
+    isTablet,
+    isWide15Inch,
+  } = useResponsiveLayout();
   const isLandscape = isTablet && width > height;
   const insets = useSafeAreaInsets();
 
   // Dynamic Responsive Insets & Paddings for iOS (Dynamic Island / Notch / Home Bar) & Android
   const topInset = Platform.OS === "ios"
     ? (insets.top > 0 ? insets.top + (isTablet ? 10 : 6) : (isTablet ? 24 : 50))
-    : (StatusBar.currentHeight || insets.top || 24) + 10;
+    : (StatusBar.currentHeight || insets.top || 24) + (isShortLandscape ? 4 : 10);
 
   const bottomInset = Platform.OS === "ios"
     ? (insets.bottom > 0 ? insets.bottom + (isTablet ? 8 : 6) : 20)
-    : 16;
+    : (isShortLandscape ? 8 : Math.max(insets.bottom + 8, 22));
 
-  // On iPad, use balanced responsive horizontal padding that centers content nicely on wide screens
+  // On 15" POS / Tablet, center content cleanly; on 5.9" compact use 12px padding
+  const maxContainerWidth = isWide15Inch ? 1360 : 1220;
   const horizPad = isTablet
-    ? (isLandscape ? Math.max(32, (width - 1220) / 2) : Math.max(28, (width - 980) / 2))
-    : 16;
+    ? (isLandscape ? Math.max(28, (width - maxContainerWidth) / 2) : Math.max(24, (width - 980) / 2))
+    : (isCompact ? 12 : 16);
 
   const [image, setImage] = useState(null);
   const [sales, setSales] = useState([]);
   const [expiredProducts, setExpiredProducts] = useState([]);
+  const [customerCount, setCustomerCount] = useState(0);
+  const [khataDueTotal, setKhataDueTotal] = useState(0);
   const [showScanOptions, setShowScanOptions] = useState(false);
   const [profitView, setProfitView] = useState("total");
   const [page, setPage] = useState(0);
@@ -130,6 +141,11 @@ export default function Dashboard({ navigation }) {
           setIsRestaurant(isRestaurantShop(cachedType));
         }
         checkUserSubscription(session.uid);
+
+        // 🔔 Ensure Seller FCM Token is active & synced to Firestore
+        saveSellerFCMToken(session.uid).catch((err) => {
+          console.log("FCM token sync on session load notice:", err);
+        });
       }
     } catch (e) {
       console.log("Session load error:", e);
@@ -159,6 +175,7 @@ export default function Dashboard({ navigation }) {
           setUserPlan(plan);
           setSubscriptionStatus("active");
           if (plan.toLowerCase().includes("basic")) setPlanColor("#6366F1");
+          else if (plan.toLowerCase().includes("partner")) setPlanColor("#0EA5E9");
           else if (plan.toLowerCase().includes("premium")) setPlanColor("#16A34A");
           else if (plan.toLowerCase().includes("pro")) setPlanColor("#D97706");
           else setPlanColor("#10B981");
@@ -280,9 +297,91 @@ export default function Dashboard({ navigation }) {
         console.log("Expired products listener handled offline");
       }
     );
+    const unsubCustomers = onSnapshot(
+      collection(db, "users", userUid, "customers"),
+      (snap) => {
+        setCustomerCount(snap.size);
+        const due = snap.docs.reduce((sum, d) => sum + Number(d.data()?.creditBalance || 0), 0);
+        setKhataDueTotal(due);
+      },
+      () => {
+        console.log("Customers listener handled offline");
+      }
+    );
     return () => {
       unsubSales();
       unsubExpired();
+      unsubCustomers();
+    };
+  }, [userUid]);
+
+  // 🔔 Real-time incoming online orders listener for Heads-Up Notification with Sound
+  useEffect(() => {
+    if (!userUid) return;
+
+    let isInitialLocal = true;
+    let isInitialGlobal = true;
+    const notifiedOrders = new Set();
+
+    const handleNewOrder = (change, isGlobal) => {
+      const ord = change.doc.data() || {};
+      const orderId = String(change.doc.id);
+      const custName = (ord.customerName || "").toLowerCase().trim();
+      if (custName.includes("walk-in") || ord.isWalkIn === true) return;
+
+      const dedupeId = `${orderId}_${ord.status || "new"}`;
+      if (notifiedOrders.has(dedupeId)) return;
+      notifiedOrders.add(dedupeId);
+
+      const status = String(ord.status || "Pending Verification");
+      if (change.type === "added" || status === "Pending Verification") {
+        displayNotification({
+          title: "🛒 New Online Order!",
+          body: `Order from ${ord.customerName || "Customer"} worth ₹${ord.totalAmount || ord.total || 0}`,
+          orderId: ord.orderId || orderId,
+          status: status,
+          screen: "Orders",
+        });
+      }
+    };
+
+    const unsubLocal = onSnapshot(
+      collection(db, "users", userUid, "local_orders"),
+      (snap) => {
+        if (isInitialLocal) {
+          snap.docs.forEach((d) => notifiedOrders.add(`${d.id}_${d.data()?.status || "new"}`));
+          isInitialLocal = false;
+          return;
+        }
+        snap.docChanges().forEach((change) => {
+          if (change.type === "added") {
+            handleNewOrder(change, false);
+          }
+        });
+      },
+      (err) => console.log("Dashboard local_orders listener notice:", err)
+    );
+
+    const unsubGlobal = onSnapshot(
+      collection(db, "users", userUid, "global_orders"),
+      (snap) => {
+        if (isInitialGlobal) {
+          snap.docs.forEach((d) => notifiedOrders.add(`${d.id}_${d.data()?.status || "new"}`));
+          isInitialGlobal = false;
+          return;
+        }
+        snap.docChanges().forEach((change) => {
+          if (change.type === "added") {
+            handleNewOrder(change, true);
+          }
+        });
+      },
+      (err) => console.log("Dashboard global_orders listener notice:", err)
+    );
+
+    return () => {
+      unsubLocal();
+      unsubGlobal();
     };
   }, [userUid]);
 
@@ -615,7 +714,8 @@ export default function Dashboard({ navigation }) {
     </View>
   );
 
-  const renderStatCard = (title, amount, icon, isGreen, key) => {
+  const renderStatCard = (title, amount, icon, isGreen, key, isRed = false, onPress = null) => {
+    const handlePress = onPress || handleRestrictedClick;
     if (isTablet) {
       return (
         <TouchableOpacity
@@ -623,24 +723,33 @@ export default function Dashboard({ navigation }) {
           style={[
             styles.tabletStatCardBase,
             { backgroundColor: theme.card },
+            isRed && { borderColor: "#fca5a5", borderWidth: 1 },
           ]}
-          onPress={handleRestrictedClick}
+          onPress={handlePress}
           activeOpacity={0.8}
         >
           <View style={styles.tabletStatTopRow}>
-            <Text style={styles.tabletStatTitle} numberOfLines={1}>{title}</Text>
+            <Text style={[styles.tabletStatTitle, isRed && { color: "#ef4444" }]} numberOfLines={1}>{title}</Text>
             <View
               style={[
-                isGreen ? styles.iconCircleGreen : [styles.iconCircleMode, { backgroundColor: modeLightBg }],
+                isRed
+                  ? { backgroundColor: "#fee2e2" }
+                  : isGreen
+                  ? styles.iconCircleGreen
+                  : [styles.iconCircleMode, { backgroundColor: modeLightBg }],
                 styles.tabletIconCircle,
               ]}
             >
-              <Icon name={icon} size={20} color={isGreen ? "#16a34a" : modeAccent} />
+              <Icon name={icon} size={20} color={isRed ? "#ef4444" : isGreen ? "#16a34a" : modeAccent} />
             </View>
           </View>
           <Text
             style={[
-              isGreen ? styles.amountGreen : [styles.amount, { color: modeAccent }],
+              isRed
+                ? { color: "#ef4444" }
+                : isGreen
+                ? styles.amountGreen
+                : [styles.amount, { color: modeAccent }],
               styles.tabletAmount,
             ]}
             numberOfLines={1}
@@ -658,15 +767,23 @@ export default function Dashboard({ navigation }) {
         key={key}
         style={[
           styles.statCard,
+          isCompact && { paddingVertical: 14, paddingHorizontal: 12 },
           { backgroundColor: theme.card },
+          isRed && { borderColor: "#fca5a5", borderWidth: 1 },
         ]}
-        onPress={handleRestrictedClick}
+        onPress={handlePress}
         activeOpacity={0.8}
       >
         <View style={{ flex: 1, marginRight: 8 }}>
-          <Text style={styles.statTitle}>{title}</Text>
+          <Text style={[styles.statTitle, isRed && { color: "#ef4444" }]}>{title}</Text>
           <Text
-            style={isGreen ? styles.amountGreen : [styles.amount, { color: modeAccent }]}
+            style={
+              isRed
+                ? { color: "#ef4444", fontWeight: "800", fontSize: 16 }
+                : isGreen
+                ? styles.amountGreen
+                : [styles.amount, { color: modeAccent }]
+            }
             numberOfLines={1}
             adjustsFontSizeToFit={true}
             minimumFontScale={0.75}
@@ -675,9 +792,15 @@ export default function Dashboard({ navigation }) {
           </Text>
         </View>
         <View
-          style={isGreen ? styles.iconCircleGreen : [styles.iconCircleMode, { backgroundColor: modeLightBg }]}
+          style={
+            isRed
+              ? { width: 34, height: 34, borderRadius: 17, backgroundColor: "#fee2e2", justifyContent: "center", alignItems: "center" }
+              : isGreen
+              ? styles.iconCircleGreen
+              : [styles.iconCircleMode, { backgroundColor: modeLightBg }]
+          }
         >
-          <Icon name={icon} size={18} color={isGreen ? "#16a34a" : modeAccent} />
+          <Icon name={icon} size={18} color={isRed ? "#ef4444" : isGreen ? "#16a34a" : modeAccent} />
         </View>
       </TouchableOpacity>
     );
@@ -709,14 +832,43 @@ export default function Dashboard({ navigation }) {
         icon: "cash-multiple",
         isGreen: true,
       },
+      {
+        title: "Waste Loss",
+        amount: isLocked ? "🔒 Locked" : `₹ ${(profitView === "month" ? monthExpiredLoss : todayExpiredLoss).toFixed(2)}`,
+        icon: "delete-alert-outline",
+        isGreen: false,
+        isRed: true,
+        onPress: () => navigation.navigate("WasteManagement"),
+      },
+      {
+        title: khataDueTotal > 0 ? `CRM (Due ₹${khataDueTotal.toFixed(0)})` : "Customer CRM",
+        amount: isLocked ? "🔒 Locked" : `${customerCount} Customers`,
+        icon: "account-group-outline",
+        isGreen: false,
+        onPress: () => navigation.navigate("Customers"),
+      },
+      {
+        title: "Terminals",
+        amount: "POS Counters",
+        icon: "monitor-dashboard",
+        isGreen: false,
+        onPress: () => navigation.navigate("TerminalManagement"),
+      },
+      {
+        title: "Finance Manager",
+        amount: "P&L & Accounts",
+        icon: "briefcase-check-outline",
+        isGreen: true,
+        onPress: () => navigation.navigate("FinanceDashboard"),
+      },
     ];
 
     if (layoutMode === "row") {
       return (
-        <View style={styles.tabletStatsRow}>
+        <View style={[styles.tabletStatsRow, { flexWrap: "wrap" }]}>
           {cardsData.map((c, i) => (
-            <View key={i} style={{ flex: 1 }}>
-              {renderStatCard(c.title, c.amount, c.icon, c.isGreen, i)}
+            <View key={i} style={{ width: "23.5%", flexGrow: 1, minWidth: 170 }}>
+              {renderStatCard(c.title, c.amount, c.icon, c.isGreen, i, c.isRed, c.onPress)}
             </View>
           ))}
         </View>
@@ -728,7 +880,7 @@ export default function Dashboard({ navigation }) {
         <View style={styles.tabletStats2x2Grid}>
           {cardsData.map((c, i) => (
             <View key={i} style={styles.tabletStats2x2Item}>
-              {renderStatCard(c.title, c.amount, c.icon, c.isGreen, i)}
+              {renderStatCard(c.title, c.amount, c.icon, c.isGreen, i, c.isRed, c.onPress)}
             </View>
           ))}
         </View>
@@ -737,7 +889,7 @@ export default function Dashboard({ navigation }) {
 
     return (
       <View style={styles.statsGrid}>
-        {cardsData.map((c, i) => renderStatCard(c.title, c.amount, c.icon, c.isGreen, i))}
+        {cardsData.map((c, i) => renderStatCard(c.title, c.amount, c.icon, c.isGreen, i, c.isRed, c.onPress))}
       </View>
     );
   };
@@ -792,7 +944,7 @@ export default function Dashboard({ navigation }) {
           },
         ]}
       >
-        <View style={[styles.topBar, isTablet && { maxWidth: 1220, width: "100%", alignSelf: "center" }]}>
+        <View style={[styles.topBar, isTablet && { maxWidth: maxContainerWidth, width: "100%", alignSelf: "center" }]}>
           <View style={styles.leftTop}>
             <TouchableOpacity
               onPress={() => {
@@ -803,15 +955,16 @@ export default function Dashboard({ navigation }) {
               style={{ flexDirection: "row", alignItems: "center" }}
             >
               {shopLogo ? (
-                <Image source={{ uri: shopLogo }} style={styles.storeLogo} />
+                <Image source={{ uri: shopLogo }} style={[styles.storeLogo, isCompact && { width: 40, height: 40, borderRadius: 12, marginRight: 8 }]} />
               ) : (
                 <View
                   style={[
                     styles.storeIconBox,
+                    isCompact && { width: 40, height: 40, borderRadius: 12, marginRight: 8 },
                     { backgroundColor: isRestaurant ? "#16a34a" : modeAccent },
                   ]}
                 >
-                  <Icon name={isRestaurant ? "silverware-fork-knife" : "store"} size={26} color="#fff" />
+                  <Icon name={isRestaurant ? "silverware-fork-knife" : "store"} size={isCompact ? 22 : 26} color="#fff" />
                 </View>
               )}
               <View style={{ flexShrink: 1, justifyContent: "center" }}>
@@ -821,9 +974,10 @@ export default function Dashboard({ navigation }) {
                     ellipsizeMode="tail"
                     style={[
                       styles.shopTitle,
+                      isCompact && { fontSize: 18 },
                       {
                         color: theme.text,
-                        maxWidth: isTablet ? 500 : Math.max(140, width - 210),
+                        maxWidth: isTablet ? 500 : Math.max(120, width - (isCompact ? 196 : 210)),
                       },
                     ]}
                   >
@@ -888,11 +1042,18 @@ export default function Dashboard({ navigation }) {
 
           <View style={styles.topRight}>
             <TouchableOpacity
-              style={[styles.orderBtn, { backgroundColor: modeAccent }]}
+              style={[styles.orderBtn, isCompact && { width: 40, height: 40, borderRadius: 12, marginRight: 6 }, { backgroundColor: modeAccent }]}
+              onPress={() => navigation.navigate("Customers")}
+              activeOpacity={0.8}
+            >
+              <Icon name="account-group-outline" size={isCompact ? 20 : 22} color="#fff" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.orderBtn, isCompact && { width: 40, height: 40, borderRadius: 12, marginRight: 6 }, { backgroundColor: modeAccent }]}
               onPress={() => navigation.navigate("Orders", { appMode: isGlobalMode ? "global" : "local" })}
               activeOpacity={0.8}
             >
-              <Icon name="clipboard-list-outline" size={24} color="#fff" />
+              <Icon name="clipboard-list-outline" size={isCompact ? 21 : 24} color="#fff" />
             </TouchableOpacity>
             <TouchableOpacity
               onPress={() => {
@@ -902,10 +1063,10 @@ export default function Dashboard({ navigation }) {
               activeOpacity={0.8}
             >
               {image ? (
-                <Image source={{ uri: image }} style={styles.profile} />
+                <Image source={{ uri: image }} style={[styles.profile, isCompact && { width: 40, height: 40, borderRadius: 20 }]} />
               ) : (
-                <View style={[styles.profilePlaceholder, { backgroundColor: modeAccent }]}>
-                  <Icon name="account" size={24} color="#fff" />
+                <View style={[styles.profilePlaceholder, isCompact && { width: 40, height: 40, borderRadius: 20 }, { backgroundColor: modeAccent }]}>
+                  <Icon name="account" size={isCompact ? 21 : 24} color="#fff" />
                 </View>
               )}
             </TouchableOpacity>
@@ -928,11 +1089,44 @@ export default function Dashboard({ navigation }) {
                 style={styles.dropdownItem}
                 onPress={() => {
                   setShowProfileMenu(false);
+                  navigation.navigate("Customers");
+                }}
+              >
+                <Icon name="account-group-outline" size={20} color={theme.text} />
+                <Text style={[styles.dropdownText, { color: theme.text }]}>Customer CRM</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.dropdownItem}
+                onPress={() => {
+                  setShowProfileMenu(false);
                   navigation.navigate("StaffCreation");
                 }}
               >
                 <Icon name="account-plus-outline" size={20} color={theme.text} />
                 <Text style={[styles.dropdownText, { color: theme.text }]}>Staff Creation</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.dropdownItem}
+                onPress={() => {
+                  setShowProfileMenu(false);
+                  navigation.navigate("TerminalManagement");
+                }}
+              >
+                <Icon name="monitor-dashboard" size={20} color="#4f46e5" />
+                <Text style={[styles.dropdownText, { color: "#4f46e5", fontWeight: "700" }]}>Terminals</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.dropdownItem}
+                onPress={() => {
+                  setShowProfileMenu(false);
+                  navigation.navigate("FinanceDashboard");
+                }}
+              >
+                <Icon name="briefcase-check-outline" size={20} color="#0f766e" />
+                <Text style={[styles.dropdownText, { color: "#0f766e", fontWeight: "700" }]}>Finance Manager</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1116,24 +1310,21 @@ export default function Dashboard({ navigation }) {
       {showScanOptions && (
         <View style={styles.modalBg}>
           <View style={styles.newModalBox}>
-            <Text style={styles.modalTitle}>
-              {isRestaurant ? "Choose Action" : "Choose Scan Type"}
-            </Text>
-            <TouchableOpacity
-              style={styles.modalOption}
-              onPress={() => {
-                setShowScanOptions(false);
-                navigation.navigate("Sales");
-              }}
-              activeOpacity={0.8}
-            >
-              <Icon name={isRestaurant ? "cash-register" : "cash"} size={22} color="#16a34a" />
-              <Text style={styles.modalOptionText}>
-                {isRestaurant ? "Sales Billing" : "Sales Scan"}
-              </Text>
-            </TouchableOpacity>
+            <Text style={styles.modalTitle}>Choose Action</Text>
             {isRestaurant ? (
               <>
+                <TouchableOpacity
+                  style={styles.modalOption}
+                  onPress={() => {
+                    setShowScanOptions(false);
+                    navigation.navigate("Sales");
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="cash-register" size={22} color="#16a34a" />
+                  <Text style={styles.modalOptionText}>Sales Billing</Text>
+                </TouchableOpacity>
+
                 <TouchableOpacity
                   style={styles.modalOption}
                   onPress={() => {
@@ -1150,7 +1341,7 @@ export default function Dashboard({ navigation }) {
                   style={styles.modalOption}
                   onPress={() => {
                     setShowScanOptions(false);
-                    navigation.navigate("AddFoods");
+                    navigation.navigate("FoodScan");
                   }}
                   activeOpacity={0.8}
                 >
@@ -1159,17 +1350,43 @@ export default function Dashboard({ navigation }) {
                 </TouchableOpacity>
               </>
             ) : (
-              <TouchableOpacity
-                style={styles.modalOption}
-                onPress={() => {
-                  setShowScanOptions(false);
-                  navigation.navigate("Scan");
-                }}
-                activeOpacity={0.8}
-              >
-                <Icon name="cube-scan" size={22} color={modeAccent} />
-                <Text style={styles.modalOptionText}>Purchase Scan</Text>
-              </TouchableOpacity>
+              <>
+                <TouchableOpacity
+                  style={styles.modalOption}
+                  onPress={() => {
+                    setShowScanOptions(false);
+                    navigation.navigate("ShopBilling");
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="cash-register" size={22} color="#16a34a" />
+                  <Text style={styles.modalOptionText}>Sales Billing</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.modalOption}
+                  onPress={() => {
+                    setShowScanOptions(false);
+                    navigation.navigate("Sales", { mode: "scan" });
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="barcode-scan" size={22} color={modeAccent || "#6366f1"} />
+                  <Text style={styles.modalOptionText}>Sales Scan</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.modalOption}
+                  onPress={() => {
+                    setShowScanOptions(false);
+                    navigation.navigate("Scan");
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="cube-scan" size={22} color={modeAccent || "#6366f1"} />
+                  <Text style={styles.modalOptionText}>Purchase Scan</Text>
+                </TouchableOpacity>
+              </>
             )}
             <TouchableOpacity style={styles.closeBtn} onPress={() => setShowScanOptions(false)} activeOpacity={0.8}>
               <Text style={{ color: "#fff", fontWeight: "700" }}>Cancel</Text>
@@ -1191,10 +1408,11 @@ export default function Dashboard({ navigation }) {
         <View
           style={[
             styles.bottomNav,
+            isCompact && { height: 64, borderRadius: 22 },
             isTablet && styles.tabletBottomNav,
             {
               backgroundColor: theme.card,
-              width: isTablet ? Math.min(680, width - 64) : width - horizPad * 2,
+              width: isTablet ? Math.min(720, width - 64) : width - horizPad * 2,
             },
           ]}
         >
@@ -1231,6 +1449,7 @@ export default function Dashboard({ navigation }) {
           <TouchableOpacity
             style={[
               styles.scanBtn,
+              isCompact && { width: 54, height: 54, borderRadius: 27, top: -21, marginLeft: -27 },
               isTablet && styles.tabletScanBtn,
               {
                 backgroundColor: isRestaurant ? "#16a34a" : modeAccent,
@@ -1650,7 +1869,6 @@ const styles = StyleSheet.create({
   // TABLET RESPONSIVE STYLES
   // ==========================================
   tabletScrollContainer: {
-    maxWidth: 1220,
     width: "100%",
     alignSelf: "center",
   },

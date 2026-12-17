@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -14,9 +14,13 @@ import {
   Platform,
   Switch,
   KeyboardAvoidingView,
+  Modal,
+  FlatList,
 } from "react-native";
 import Icon from "react-native-vector-icons/MaterialCommunityIcons";
+import { WebView } from "react-native-webview";
 import { auth, db, storage } from "../../utils/firebaseConfig";
+import { removeProductBackground } from "../../utils/backgroundRemover";
 import {
   collection,
   addDoc,
@@ -91,6 +95,176 @@ export default function AddFoodsScreen({ navigation, route }) {
   const [allFoods, setAllFoods] = useState([]);
   const [activeTab, setActiveTab] = useState(isEditing ? "form" : "form"); // "form" | "recent"
 
+  // Web Image Search States
+  const [webImageGridModal, setWebImageGridModal] = useState(false);
+  const [webSearchSearching, setWebSearchSearching] = useState(false);
+  const [webSearchResults, setWebSearchResults] = useState([]);
+  const [webSearchQuery, setWebSearchQuery] = useState("");
+  const [scraperUrl, setScraperUrl] = useState("");
+  const headlessWebRef = useRef(null);
+
+  // Background Removal State
+  const [isRemovingBackground, setIsRemovingBackground] = useState(false);
+  const [bgRemovalStatus, setBgRemovalStatus] = useState("");
+
+  const processImageBackground = async (uri) => {
+    if (!uri) return uri;
+    setIsRemovingBackground(true);
+    setBgRemovalStatus("Applying studio white background…");
+    try {
+      const result = await removeProductBackground(uri, {
+        backgroundMode: "studio",
+        backgroundColor: "#FFFFFF",
+        padding: 0.10,
+        outputSize: 1024,
+      });
+      const finalUri = result.studioUri || result.uri || uri;
+      setFoodImage(finalUri);
+      return finalUri;
+    } catch (err) {
+      console.log("[AddFoodsScreen] Background removal error, keeping original:", err);
+      setFoodImage(uri);
+      return uri;
+    } finally {
+      setIsRemovingBackground(false);
+      setBgRemovalStatus("");
+    }
+  };
+
+  const extractImagesJS = `
+    (function() {
+      try {
+        var imgs = [];
+        var elements = document.querySelectorAll('img');
+        for (var i = 0; i < elements.length; i++) {
+          var src = elements[i].src || elements[i].getAttribute('data-src') || elements[i].getAttribute('src');
+          if (src && (src.startsWith('http://') || src.startsWith('https://')) && !src.includes('google.com/images/cleardot') && !src.includes('favicon')) {
+            imgs.push(src);
+          }
+        }
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GOOGLE_IMGS', data: imgs }));
+      } catch(e) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ERROR', message: e.toString() }));
+      }
+    })();
+    true;
+  `;
+
+  const handleHeadlessMessage = (event) => {
+    try {
+      const parsed = JSON.parse(event.nativeEvent.data);
+      if (parsed.type === "GOOGLE_IMGS" && Array.isArray(parsed.data) && parsed.data.length > 0) {
+        const unique = [...new Set(parsed.data.filter(Boolean))];
+        setWebSearchResults((prev) => [...new Set([...unique, ...prev])]);
+        setWebSearchSearching(false);
+      }
+    } catch (e) {
+      console.log("Headless parse error:", e);
+    }
+  };
+
+  const executeWebSearch = async (termToSearch) => {
+    if (!termToSearch || !termToSearch.trim()) return;
+    setWebSearchSearching(true);
+
+    const cleaned = termToSearch
+      .replace(/\b\d+(\.\d+)?\s*(g|gm|gms|kg|ml|l|ltr|pcs|pack|pk)\b/gi, "")
+      .replace(/[^\w\s]/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const targetTerm = cleaned || termToSearch.trim();
+    const direct = [];
+
+    // 1. TheMealDB (curated restaurant-grade food dish photos)
+    try {
+      const mealRes = await fetch(`https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(targetTerm)}`);
+      const mealData = await mealRes.json();
+      mealData?.meals?.forEach((m) => {
+        if (m.strMealThumb && !direct.includes(m.strMealThumb)) {
+          direct.push(m.strMealThumb);
+        }
+      });
+    } catch (e) {
+      console.log("MealDB search error:", e);
+    }
+
+    // 2. Wikipedia Food Articles (official dish images)
+    try {
+      const wikiArticleUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(targetTerm + " food")}&gsrlimit=12&prop=pageimages&pithumbsize=600&format=json&origin=*`;
+      const wikiArtRes = await fetch(wikiArticleUrl);
+      const wikiArtData = await wikiArtRes.json();
+      if (wikiArtData?.query?.pages) {
+        Object.values(wikiArtData.query.pages).forEach((p) => {
+          const src = p.thumbnail?.source;
+          if (src && !src.endsWith(".svg.png") && !src.includes("logo") && !direct.includes(src)) {
+            direct.push(src);
+          }
+        });
+      }
+    } catch (e) {
+      console.log("Wiki articles error:", e);
+    }
+
+    // 3. Open Food Facts (real product packaging & foods)
+    try {
+      const offUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(targetTerm)}&search_simple=1&action=process&json=1&page_size=10`;
+      const offRes = await fetch(offUrl);
+      const offData = await offRes.json();
+      offData?.products?.forEach((p) => {
+        if (p.image_url && !direct.includes(p.image_url)) {
+          direct.push(p.image_url);
+        }
+      });
+    } catch (e) {
+      console.log("Open Food Facts error:", e);
+    }
+
+    // 4. Wikimedia Commons (Strictly filtered for food dishes, excluding buildings/streets)
+    try {
+      const encoded = encodeURIComponent(targetTerm + " food dish meal");
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encoded}&gsrnamespace=6&gsrlimit=25&prop=imageinfo&iiprop=url&iiurlwidth=500&format=json&origin=*`;
+      const wikiRes = await fetch(wikiUrl);
+      const wikiData = await wikiRes.json();
+      const badWords = ["magdeburg", "building", "street", "house", "road", "fence", "station", "church", "monument", "statue", "park", "town", "city", "germany", "graveyard", "cemetery", "car", "vehicle", "portrait", "castle", "burg bei", "convent", "architecture", "facade", "sidewalk", "hall", "plaza", "avenue", "sign", "map", "flag", "diagram", "chart"];
+      if (wikiData?.query?.pages) {
+        Object.values(wikiData.query.pages).forEach((page) => {
+          const title = (page.title || "").toLowerCase();
+          const isBad = badWords.some((w) => title.includes(w)) || title.endsWith(".pdf") || title.endsWith(".tif") || title.endsWith(".svg") || title.endsWith(".djvu");
+          if (!isBad && page.imageinfo?.[0]) {
+            const u = page.imageinfo[0].thumburl || page.imageinfo[0].url;
+            if (u && !direct.includes(u)) {
+              direct.push(u);
+            }
+          }
+        });
+      }
+    } catch (e) {
+      console.log("Wikimedia error:", e);
+    }
+
+    if (direct.length > 0) {
+      setWebSearchResults(direct);
+    }
+
+    const googleSearchUrl = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(targetTerm + " food dish meal")}`;
+    setScraperUrl(googleSearchUrl);
+
+    setTimeout(() => {
+      setWebSearchSearching(false);
+    }, 3500);
+  };
+
+  const handleOpenWebSearchModal = () => {
+    const raw = foodName.trim() || (category && category !== "Main Course" ? category.trim() : "") || "";
+    setWebSearchQuery(raw);
+    setWebSearchResults([]);
+    setWebImageGridModal(true);
+    if (raw) {
+      executeWebSearch(raw);
+    }
+  };
+
   const user = auth.currentUser;
 
   // Listen to existing categories & foods
@@ -134,7 +308,7 @@ export default function AddFoodsScreen({ navigation, route }) {
         if (res.assets && res.assets.length > 0) {
           const pickedAsset = res.assets[0];
           if (pickedAsset.uri) {
-            setFoodImage(pickedAsset.uri);
+            await processImageBackground(pickedAsset.uri);
           }
         }
       }
@@ -427,18 +601,43 @@ export default function AddFoodsScreen({ navigation, route }) {
           >
             {/* 1. FOOD IMAGE PICKER */}
             <View style={styles.sectionCard}>
-              <Text style={styles.fieldLabel}>Food Image (Optional)</Text>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <Text style={styles.fieldLabel}>Food Image (Optional)</Text>
+                <TouchableOpacity
+                  onPress={handleOpenWebSearchModal}
+                  activeOpacity={0.7}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    backgroundColor: darkMode ? "#334155" : "#e0e7ff",
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 14,
+                  }}
+                >
+                  <Icon name="magnify" size={16} color="#6366f1" style={{ marginRight: 4 }} />
+                  <Text style={{ fontSize: 11, fontWeight: "800", color: "#6366f1" }}>Search web</Text>
+                </TouchableOpacity>
+              </View>
               <TouchableOpacity
                 onPress={handlePickImage}
                 activeOpacity={0.8}
+                disabled={isRemovingBackground}
                 style={[
                   styles.imageUploadBox,
                   { backgroundColor: darkMode ? "#1e293b" : "#f1f5f9" },
                 ]}
               >
-                {foodImage ? (
-                  <View style={{ width: "100%", height: "100%" }}>
-                    <Image source={{ uri: foodImage }} style={styles.uploadedPreview} resizeMode="cover" />
+                {isRemovingBackground ? (
+                  <View style={styles.imagePlaceholder}>
+                    <ActivityIndicator size="large" color="#6366f1" />
+                    <Text style={[styles.imagePlaceholderText, { color: "#6366f1", marginTop: 8 }]}>
+                      Applying studio white background...
+                    </Text>
+                  </View>
+                ) : foodImage ? (
+                  <View style={{ width: "100%", height: "100%", backgroundColor: "#ffffff", justifyContent: "center", alignItems: "center" }}>
+                    <Image source={{ uri: foodImage }} style={styles.uploadedPreview} resizeMode="contain" />
                     <View style={styles.imageOverlayBadge}>
                       <Icon name="camera" size={16} color="#fff" />
                       <Text style={{ color: "#fff", fontSize: 12, marginLeft: 4, fontWeight: "600" }}>Change</Text>
@@ -818,6 +1017,98 @@ export default function AddFoodsScreen({ navigation, route }) {
             })
           )}
         </ScrollView>
+      )}
+
+      {/* WEB IMAGE SEARCH MODAL */}
+      <Modal visible={webImageGridModal} animationType="slide" transparent={false} onRequestClose={() => setWebImageGridModal(false)}>
+        <SafeAreaView style={{ flex: 1, backgroundColor: darkMode ? "#0f172a" : "#0b141a" }}>
+          <StatusBar barStyle="light-content" backgroundColor={darkMode ? "#0f172a" : "#0b141a"} />
+             
+          <View style={{ flexDirection: "row", alignItems: "center", padding: 12, borderBottomWidth: 1, borderBottomColor: "#1f2c34" }}>
+            <TouchableOpacity activeOpacity={0.7} onPress={() => setWebImageGridModal(false)} style={{ padding: 6 }}>
+              <Icon name="arrow-left" size={24} color="#e9edef" />
+            </TouchableOpacity>
+            <View style={{ flex: 1, marginHorizontal: 10, flexDirection: "row", alignItems: "center", backgroundColor: "#1f2c34", borderRadius: 20, paddingHorizontal: 12, height: 42 }}>
+              <TextInput
+                value={webSearchQuery}
+                onChangeText={setWebSearchQuery}
+                placeholder="Search web for food photos..."
+                placeholderTextColor="#8696a0"
+                style={{ flex: 1, color: "#ffffff", fontSize: 15 }}
+                onSubmitEditing={() => executeWebSearch(webSearchQuery)}
+                returnKeyType="search"
+              />
+              {webSearchQuery.length > 0 && (
+                <TouchableOpacity activeOpacity={0.7} onPress={() => setWebSearchQuery("")}>
+                  <Icon name="close" size={18} color="#8696a0" />
+                </TouchableOpacity>
+              )}
+            </View>
+            <TouchableOpacity activeOpacity={0.7} onPress={() => executeWebSearch(webSearchQuery)} style={{ padding: 6 }}>
+              <Icon name="magnify" size={24} color="#00a884" />
+            </TouchableOpacity>
+          </View>
+
+          {webSearchSearching ? (
+            <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
+              <ActivityIndicator size="large" color="#00a884" />
+              <Text style={{ color: "#8696a0", marginTop: 12, fontSize: 14 }}>Searching food photos on web...</Text>
+            </View>
+          ) : (
+            <FlatList
+              data={webSearchResults}
+              numColumns={3}
+              keyExtractor={(item, index) => index.toString()}
+              contentContainerStyle={{ padding: 4 }}
+              renderItem={({ item }) => (
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={async () => {
+                    setWebImageGridModal(false);
+                    await processImageBackground(item);
+                  }}
+                  style={{
+                    flex: 1 / 3,
+                    aspectRatio: 1,
+                    margin: 3,
+                    backgroundColor: "#ffffff",
+                    borderRadius: 8,
+                    overflow: "hidden",
+                    justifyContent: "center",
+                    alignItems: "center",
+                    borderWidth: foodImage === item ? 2.5 : 1,
+                    borderColor: foodImage === item ? "#6366f1" : "#334155"
+                  }}
+                >
+                  <Image source={{ uri: item }} style={{ width: "95%", height: "95%" }} resizeMode="cover" />
+                </TouchableOpacity>
+              )}
+              ListEmptyComponent={
+                <View style={{ flex: 1, alignItems: "center", marginTop: 60, paddingHorizontal: 20 }}>
+                  <Icon name="image-search-outline" size={60} color="#8696a0" />
+                  <Text style={{ color: "#8696a0", marginTop: 12, textAlign: "center", fontSize: 14 }}>
+                    {webSearchQuery ? `No photos found for "${webSearchQuery}". Try another keyword!` : "Type a dish name above and tap Search."}
+                  </Text>
+                </View>
+              }
+            />
+          )}
+        </SafeAreaView>
+      </Modal>
+
+      {/* HIDDEN IN-MEMORY HEADLESS GOOGLE IMAGE SCRAPER */}
+      {scraperUrl !== "" && (
+        <View style={{ width: 0, height: 0, opacity: 0, position: 'absolute' }}>
+          <WebView
+            ref={headlessWebRef}
+            source={{ uri: scraperUrl }}
+            injectedJavaScript={extractImagesJS}
+            onMessage={handleHeadlessMessage}
+            userAgent="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36"
+            javaScriptEnabled={true}
+            domStorageEnabled={true}
+          />
+        </View>
       )}
     </SafeAreaView>
   );

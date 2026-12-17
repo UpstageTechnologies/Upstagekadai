@@ -7,10 +7,14 @@ export const PENDING_NOTIFICATION_PRESS_KEY = "pending_notification_press";
 export async function createNotificationChannel() {
   try {
     const channelId = await notifee.createChannel({
-    id: "orders_channel",
-name: "Orders",
+      id: "orders_channel",
+      name: "Orders & Alerts",
       importance: AndroidImportance.HIGH,
       sound: "default",
+      vibration: true,
+      vibrationPattern: [300, 500],
+      lights: true,
+      badge: true,
     });
 
     console.log(
@@ -38,6 +42,9 @@ export async function displayNotification({
   messageId = "",
 }) {
   try {
+    // Ensure channel exists before displaying
+    await createNotificationChannel();
+
     await notifee.displayNotification({
       title,
       body,
@@ -50,12 +57,18 @@ export async function displayNotification({
       },
 
       android: {
-channelId: "orders_channel",
+        channelId: "orders_channel",
         smallIcon: "ic_launcher",
+        sound: "default",
+        importance: AndroidImportance.HIGH,
 
         pressAction: {
           id: "default",
         },
+      },
+
+      ios: {
+        sound: "default",
       },
     });
 

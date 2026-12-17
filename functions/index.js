@@ -5,6 +5,7 @@ const {defineSecret} = require("firebase-functions/params");
 
 const admin = require("firebase-admin");
 const crypto = require("crypto");
+const https = require("https");
 const Razorpay = require("razorpay");
 
 admin.initializeApp();
@@ -15,6 +16,8 @@ const db = admin.firestore();
 const razorpayKeyIdSecret = defineSecret("RAZORPAY_KEY_ID");
 const razorpayKeySecretSecret = defineSecret("RAZORPAY_KEY_SECRET");
 const razorpayWebhookSecretParam = defineSecret("RAZORPAY_WEBHOOK_SECRET");
+// Gemini Vision AI Secret (Stored in Secret Manager)
+const geminiApiKeySecret = defineSecret("GEMINI_API_KEY");
 
 /**
  * Reads platform Razorpay credentials from Secret Manager or environment.
@@ -48,7 +51,76 @@ function getPlatformRazorpayConfig() {
   return {keyId, keySecret, webhookSecret};
 }
 
+/**
+ * Reads Gemini API key from Firebase Secret Manager or environment.
+ * @return {string}
+ */
+function getGeminiApiKeyConfig() {
+  let apiKey = "";
+  try {
+    apiKey = typeof geminiApiKeySecret.value === "function" ? geminiApiKeySecret.value() : "";
+  } catch (e) {
+    // Secret not available in environment
+  }
+  return String(apiKey || process.env.GEMINI_API_KEY || "").trim();
+}
+
+/**
+ * Sends a JSON POST request to the Gemini REST API without exposing credentials in logs.
+ * @param {string} model
+ * @param {string} apiKey
+ * @param {object} payload
+ * @return {Promise<{statusCode: number, bodyText: string}>}
+ */
+function postToGeminiApi(model, apiKey, payload) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload);
+    const req = https.request(
+        {
+          hostname: "generativelanguage.googleapis.com",
+          path: `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+          },
+          timeout: 55000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            resolve({
+              statusCode: res.statusCode || 500,
+              bodyText: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+        },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Gemini API request timed out."));
+    });
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+
 const SUBSCRIPTION_PLANS = {
+  Partner: {
+    name: "Partner",
+    prices: {
+      monthly: 299,
+    },
+    days: {
+      monthly: 30,
+    },
+    limits: {
+      inventoryLimit: 50,
+      purchaseLimit: 50,
+      reportLimitMonths: 1,
+    },
+  },
   Premium: {
     name: "Premium",
     prices: {
@@ -60,8 +132,8 @@ const SUBSCRIPTION_PLANS = {
       yearly: 365,
     },
     limits: {
-      inventoryLimit: 200,
-      purchaseLimit: 200,
+      inventoryLimit: 100,
+      purchaseLimit: 100,
       reportLimitMonths: 3,
     },
   },
@@ -76,8 +148,8 @@ const SUBSCRIPTION_PLANS = {
       yearly: 365,
     },
     limits: {
-      inventoryLimit: -1,
-      purchaseLimit: -1,
+      inventoryLimit: 200,
+      purchaseLimit: 200,
       reportLimitMonths: -1,
     },
   },
@@ -574,24 +646,35 @@ async function notifySeller(event) {
       },
 
       data: {
+        title: String(title),
+        body: String(body),
         orderId: String(
             orderData.orderId || orderId,
         ),
-
         status: String(
             orderData.status ||
           "Pending Verification",
         ),
-
         screen: "Orders",
       },
 
       android: {
         priority: "high",
-
         notification: {
           channelId: "orders_channel",
           sound: "default",
+          defaultSound: true,
+          priority: "max",
+          visibility: "public",
+        },
+      },
+      apns: {
+        payload: {
+          aps: {
+            sound: "default",
+            badge: 1,
+            contentAvailable: true,
+          },
         },
       },
     };
@@ -1344,7 +1427,7 @@ exports.createSubscriptionOrder = onCall(
 
       const planConfig = SUBSCRIPTION_PLANS[plan];
       if (!planConfig) {
-        throw new HttpsError("invalid-argument", `Invalid subscription plan: '${plan}'. Must be 'Premium' or 'Pro'.`);
+        throw new HttpsError("invalid-argument", `Invalid subscription plan: '${plan}'. Must be 'Partner', 'Premium' or 'Pro'.`);
       }
 
       const price = planConfig.prices[cycle];
@@ -1550,9 +1633,77 @@ exports.verifySubscriptionPayment = onCall(
     },
 );
 
+/**
+ * Secure backend proxy for Gemini Vision AI scanning (bill, menu, and product photo scanners).
+ * Keeps GEMINI_API_KEY in Firebase Secret Manager instead of shipping it in the mobile bundle.
+ */
+exports.geminiGenerateContent = onCall(
+    {
+      region: "us-central1",
+      invoker: "public",
+      timeoutSeconds: 60,
+      memory: "256MiB",
+      secrets: [geminiApiKeySecret],
+    },
+    async (request) => {
+      const data = request.data || {};
+      const model = String(data.model || "gemini-3.8-flash").trim();
+      const contents = data.contents;
+      const generationConfig = data.generationConfig;
+
+      if (!/^gemini-[a-z0-9.-]+$/i.test(model)) {
+        throw new HttpsError("invalid-argument", "Invalid Gemini model name.");
+      }
+
+      if (!Array.isArray(contents) || contents.length === 0) {
+        throw new HttpsError("invalid-argument", "Request contents must be a non-empty array.");
+      }
+
+      const apiKey = getGeminiApiKeyConfig();
+      if (!apiKey) {
+        throw new HttpsError(
+            "failed-precondition",
+            "Gemini API key is not configured on the backend (GEMINI_API_KEY).",
+        );
+      }
+
+      const payload = {contents};
+      if (generationConfig && typeof generationConfig === "object") {
+        payload.generationConfig = generationConfig;
+      }
+
+      try {
+        const upstream = await postToGeminiApi(model, apiKey, payload);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(upstream.bodyText);
+        } catch (parseErr) {
+          parsed = null;
+        }
+
+        if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
+          const upstreamMsg = parsed && parsed.error && parsed.error.message ?
+            parsed.error.message :
+            `Upstream Gemini API returned status ${upstream.statusCode}`;
+          console.error(`[geminiGenerateContent] Upstream error (${upstream.statusCode}): ${upstreamMsg}`);
+          throw new HttpsError("internal", `Gemini API request failed (${upstream.statusCode}): ${upstreamMsg}`);
+        }
+
+        return {
+          candidates: parsed && Array.isArray(parsed.candidates) ? parsed.candidates : [],
+        };
+      } catch (err) {
+        if (err instanceof HttpsError) throw err;
+        console.error("[geminiGenerateContent] Proxy error:", err.message);
+        throw new HttpsError("internal", err.message || "Failed to process Gemini AI request.");
+      }
+    },
+);
+
 exports._internal = {
   activateSubscriptionInTransaction,
   SUBSCRIPTION_PLANS,
   getPlatformRazorpayConfig,
+  getGeminiApiKeyConfig,
   verifyRazorpaySignature,
 };

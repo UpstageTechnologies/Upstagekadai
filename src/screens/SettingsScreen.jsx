@@ -8,6 +8,7 @@ import { launchImageLibrary } from "react-native-image-picker";
 import { auth, db } from "../utils/firebaseConfig";
 import { doc, getDoc, updateDoc, collection, getDocs } from "firebase/firestore";
 import { useTheme } from "../theme/ThemeContext";
+import { useResponsiveLayout } from "../utils/responsive";
 import { GooglePlacesAutocomplete } from "react-native-google-places-autocomplete";
 import bluetoothPrinter, {
   requestBluetoothPermissions,
@@ -28,6 +29,7 @@ import bluetoothPrinter, {
 
 export default function SettingsScreen({ navigation }) {
   const { darkMode, toggleTheme, theme } = useTheme();
+  const { isTablet, isLandscape } = useResponsiveLayout();
   const insets = useSafeAreaInsets();
   const [loading, setLoading] = useState(false);
 
@@ -116,6 +118,14 @@ export default function SettingsScreen({ navigation }) {
   const [cashEnabled, setCashEnabled] = useState(true);
   const [cashDisplayName, setCashDisplayName] = useState("");
   const [defaultPayment, setDefaultPayment] = useState("cash");
+
+  // CRM & Loyalty Config States
+  const [loyaltyEnabled, setLoyaltyEnabled] = useState(true);
+  const [pointsPerRupees, setPointsPerRupees] = useState("100");
+  const [pointsValueInRupees, setPointsValueInRupees] = useState("1");
+  const [minBillForRedeem, setMinBillForRedeem] = useState("100");
+  const [maxRedeemPercent, setMaxRedeemPercent] = useState("50");
+  const [defaultCreditLimit, setDefaultCreditLimit] = useState("5000");
 
   // Label Printing & Customization States
   const [showLabelModal, setShowLabelModal] = useState(false);
@@ -466,6 +476,14 @@ export default function SettingsScreen({ navigation }) {
             setReceiptHeader(data.receiptConfig.header || "");
             setReceiptFooter(data.receiptConfig.footer || "Thank you!");
           }
+          if (data.crmConfig) {
+            setLoyaltyEnabled(data.crmConfig.loyaltyEnabled ?? true);
+            setPointsPerRupees(String(data.crmConfig.pointsPerRupees ?? "100"));
+            setPointsValueInRupees(String(data.crmConfig.pointsValueInRupees ?? "1"));
+            setMinBillForRedeem(String(data.crmConfig.minBillForRedeem ?? "100"));
+            setMaxRedeemPercent(String(data.crmConfig.maxRedeemPercent ?? "50"));
+            setDefaultCreditLimit(String(data.crmConfig.defaultCreditLimit ?? "5000"));
+          }
           const savedReceiptLogo = await AsyncStorage.getItem(`receipt_logo_${user.uid}`);
           if (savedReceiptLogo) setReceiptLogoUri(savedReceiptLogo);
 
@@ -562,7 +580,16 @@ export default function SettingsScreen({ navigation }) {
           copies: multipleReceiptCopies,
           compatibility: printerCompatibility,
           printingMode: printingMode,
-        }
+        },
+
+        crmConfig: {
+          loyaltyEnabled,
+          pointsPerRupees: Math.max(1, Number(pointsPerRupees || 100)),
+          pointsValueInRupees: Math.max(0.1, Number(pointsValueInRupees || 1)),
+          minBillForRedeem: Math.max(0, Number(minBillForRedeem || 100)),
+          maxRedeemPercent: Math.min(100, Math.max(1, Number(maxRedeemPercent || 50))),
+          defaultCreditLimit: Math.max(0, Number(defaultCreditLimit || 5000)),
+        },
       });
 
       if (qrCodeUri) {
@@ -624,11 +651,17 @@ export default function SettingsScreen({ navigation }) {
           {currentView === "printer" && "Printer Settings"}
           {currentView === "payment" && "Payment Methods"}
           {currentView === "delivery" && "Delivery & Pickup"}
+          {currentView === "crmLoyalty" && "Customer CRM & Loyalty"}
           {currentView === "appSettings" && "App Settings"}
         </Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 50 }}>
+      <ScrollView
+        contentContainerStyle={[
+          { padding: 20, paddingBottom: 50 },
+          (isTablet || isLandscape) && { maxWidth: 860, width: "100%", alignSelf: "center" },
+        ]}
+      >
         
         {/* MAIN SETTINGS LIST */}
         {currentView === "main" && (
@@ -710,6 +743,21 @@ export default function SettingsScreen({ navigation }) {
                 <Text style={[styles.menuTitle, { color: theme.text }]}>Delivery & Pickup</Text>
                 <Text style={styles.menuSubtitle}>
                   {doorDeliveryEnabled ? "Door Delivery Available • In-Shop Pickup" : "Delivery Not Available • Pickup Only"}
+                </Text>
+              </View>
+              <Icon name="chevron-right" size={22} color="#94a3b8" />
+            </TouchableOpacity>
+            <View style={styles.menuDivider} />
+
+            {/* Customer CRM & Loyalty Settings */}
+            <TouchableOpacity style={styles.menuItem} onPress={() => setCurrentView("crmLoyalty")}>
+              <View style={[styles.menuIconContainer, { backgroundColor: "#eef2ff" }]}>
+                <Icon name="gift-outline" size={22} color="#4f46e5" />
+              </View>
+              <View style={styles.menuTextContainer}>
+                <Text style={[styles.menuTitle, { color: theme.text }]}>Customer CRM & Loyalty</Text>
+                <Text style={styles.menuSubtitle}>
+                  {loyaltyEnabled ? `₹${pointsPerRupees || 100} = 1 Pt (₹${pointsValueInRupees || 1})` : "Loyalty points off"}
                 </Text>
               </View>
               <Icon name="chevron-right" size={22} color="#94a3b8" />
@@ -1505,6 +1553,46 @@ export default function SettingsScreen({ navigation }) {
 
             <TouchableOpacity style={styles.saveActionBtn} onPress={handleSaveSettings}>
               <Text style={styles.saveActionText}>{loading ? "Saving..." : "Save Delivery Settings"}</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* 6B. CUSTOMER CRM & LOYALTY SETTINGS */}
+        {currentView === "crmLoyalty" && (
+          <View>
+            <View style={[styles.subPaymentCard, { backgroundColor: theme.card, borderColor: loyaltyEnabled ? "#4f46e5" : "rgba(0,0,0,0.08)", borderWidth: loyaltyEnabled ? 2 : 1 }]}>
+              <View style={styles.subConfigHeader}>
+                <View style={styles.paymentMethodTitleRow}>
+                  <View style={[styles.paymentIconBg, { backgroundColor: "#eef2ff" }]}>
+                    <Icon name="gift-outline" size={20} color="#4f46e5" />
+                  </View>
+                  <Text style={[styles.sectionSubtitle, { color: theme.text, marginBottom: 0, fontSize: 16 }]}>Loyalty Points Program</Text>
+                </View>
+                <Switch value={loyaltyEnabled} onValueChange={setLoyaltyEnabled} thumbColor="#ffffff" trackColor={{ false: "#e2e8f0", true: "#4f46e5" }} />
+              </View>
+
+              <View style={[styles.subConfigBody, !loyaltyEnabled && { opacity: 0.45 }]}>
+                <Text style={[styles.inputLabel, { color: theme.text }]}>Spend Amount per 1 Point (₹)</Text>
+                <TextInput editable={loyaltyEnabled} placeholder="100" placeholderTextColor="#94a3b8" keyboardType="numeric" value={pointsPerRupees} onChangeText={setPointsPerRupees} style={[styles.input, { backgroundColor: theme.background, color: theme.text }]} />
+
+                <Text style={[styles.inputLabel, { color: theme.text }]}>Value of 1 Point (₹ Discount)</Text>
+                <TextInput editable={loyaltyEnabled} placeholder="1" placeholderTextColor="#94a3b8" keyboardType="numeric" value={pointsValueInRupees} onChangeText={setPointsValueInRupees} style={[styles.input, { backgroundColor: theme.background, color: theme.text }]} />
+
+                <Text style={[styles.inputLabel, { color: theme.text }]}>Minimum Bill to Redeem Points (₹)</Text>
+                <TextInput editable={loyaltyEnabled} placeholder="100" placeholderTextColor="#94a3b8" keyboardType="numeric" value={minBillForRedeem} onChangeText={setMinBillForRedeem} style={[styles.input, { backgroundColor: theme.background, color: theme.text }]} />
+
+                <Text style={[styles.inputLabel, { color: theme.text }]}>Max Discount Allowed per Bill (%)</Text>
+                <TextInput editable={loyaltyEnabled} placeholder="50" placeholderTextColor="#94a3b8" keyboardType="numeric" value={maxRedeemPercent} onChangeText={setMaxRedeemPercent} style={[styles.input, { backgroundColor: theme.background, color: theme.text }]} />
+              </View>
+
+              <View style={styles.menuDivider} />
+
+              <Text style={[styles.inputLabel, { color: theme.text, marginTop: 8 }]}>Default Khata / Credit Limit (₹)</Text>
+              <TextInput placeholder="5000" placeholderTextColor="#94a3b8" keyboardType="numeric" value={defaultCreditLimit} onChangeText={setDefaultCreditLimit} style={[styles.input, { backgroundColor: theme.background, color: theme.text }]} />
+            </View>
+
+            <TouchableOpacity style={styles.saveActionBtn} onPress={handleSaveSettings}>
+              <Text style={styles.saveActionText}>{loading ? "Saving..." : "Save CRM & Loyalty Settings"}</Text>
             </TouchableOpacity>
           </View>
         )}

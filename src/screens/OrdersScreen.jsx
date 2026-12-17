@@ -22,6 +22,8 @@ import { getSession } from "../utils/session";
 import { useRoute, useNavigation } from "@react-navigation/native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useTheme } from "../theme/ThemeContext";
+import { useResponsiveLayout } from "../utils/responsive";
+import { hashPassword } from "../utils/cryptoUtils";
 
 const TABS = ["All", "New", "Hold", "Completed", "Rejected"];
 
@@ -33,6 +35,8 @@ export default function OrdersScreen() {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const { darkMode, theme } = useTheme();
+  const { isPosSplit, isWide15Inch, contentMaxWidth, modalMaxWidth } = useResponsiveLayout();
+  const orderCols = isWide15Inch ? 2 : isPosSplit ? 2 : 1;
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uid, setUid] = useState(null);
@@ -281,6 +285,22 @@ useEffect(() => {
             await addDoc(collection(db, "users", uid, "sales"), { billNo: bNo, invoiceId: bNo, billDate: bDate, items: globalItems, total: globalTotal, profit: globalProfit, paymentMode: "ONLINE", isGlobalMode: true, createdAt: serverTimestamp() });
           }
         }
+
+        // Close and synchronize task in delivery_orders collection
+        try {
+          await updateDoc(doc(db, "delivery_orders", orderId), {
+            status: "delivered",
+            deliveredAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (_) {}
+        try {
+          await updateDoc(doc(db, "users", uid, "delivery_orders", orderId), {
+            status: "delivered",
+            deliveredAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (_) {}
       }
       if (customerUid) {
         const customerRef = doc(db, "customers", customerUid, "orders", orderId);
@@ -292,6 +312,18 @@ useEffect(() => {
             return shop;
           });
           await updateDoc(customerRef, { status: status, orderedShops: updatedShops });
+        }
+
+        if (status === "Delivered") {
+          try {
+            await addDoc(collection(db, "customers", customerUid, "notifications"), {
+              title: "🎉 Order Delivered!",
+              message: `Your order #${orderId} from ${shopProfile.name || "Our Store"} has been delivered. Thank you!`,
+              orderId: orderId,
+              type: "order_delivered",
+              createdAt: serverTimestamp(),
+            });
+          } catch (_) {}
         }
       }
     } catch (e) {
@@ -415,13 +447,57 @@ useEffect(() => {
     }
   };
 
+  const extractLatLng = (source = {}) => {
+    if (!source || typeof source !== "object") return { lat: null, lng: null };
+    const nested =
+      source.deliveryLocation ||
+      source.customerLocation ||
+      source.shopLocation ||
+      source.location ||
+      source.coords ||
+      {};
+    const rawLat =
+      source.deliveryLatitude ??
+      source.customerLatitude ??
+      source.shopLatitude ??
+      source.latitude ??
+      source.lat ??
+      nested.latitude ??
+      nested.lat ??
+      null;
+    const rawLng =
+      source.deliveryLongitude ??
+      source.customerLongitude ??
+      source.shopLongitude ??
+      source.longitude ??
+      source.lng ??
+      source.lon ??
+      nested.longitude ??
+      nested.lng ??
+      nested.lon ??
+      null;
+    const lat = rawLat !== null && rawLat !== "" && Number.isFinite(Number(rawLat)) ? Number(rawLat) : null;
+    const lng = rawLng !== null && rawLng !== "" && Number.isFinite(Number(rawLng)) ? Number(rawLng) : null;
+    return { lat, lng };
+  };
+
+  const buildGoogleMapsUrl = (address = "", lat = null, lng = null) => {
+    if (lat !== null && lng !== null) {
+      return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+    }
+    const cleanAddr = asText(address).trim();
+    if (!cleanAddr || cleanAddr === "Address not provided") return "";
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cleanAddr)}`;
+  };
+
   // Assign Order to Delivery Boy & Send task to Delivery App
   const handleAssignDelivery = async () => {
     if (!orderToDeliver || !uid) return;
 
     let finalStaffName = selectedDeliveryStaff?.name || customDeliveryBoyName.trim();
-    let finalStaffPhone = selectedDeliveryStaff?.mobile || customDeliveryBoyPhone.trim();
+    let finalStaffPhone = selectedDeliveryStaff?.mobile || selectedDeliveryStaff?.phone || customDeliveryBoyPhone.trim();
     let finalStaffId = selectedDeliveryStaff?.staffId || selectedDeliveryStaff?.id || "";
+    let autoCreatedCredentials = null;
 
     if (!finalStaffName) {
       Alert.alert("Missing Delivery Boy", "Please select or enter the Delivery Boy's name.");
@@ -435,7 +511,7 @@ useEffect(() => {
       if (!selectedDeliveryStaff && finalStaffPhone) {
         const cleanCustomPhone = finalStaffPhone.replace(/\D/g, "");
         const existingStaff = deliveryStaffList.find(
-          (s) => (s.mobile || "").replace(/\D/g, "") === cleanCustomPhone
+          (s) => (s.mobile || s.phone || "").replace(/\D/g, "") === cleanCustomPhone
         );
 
         if (existingStaff) {
@@ -445,19 +521,31 @@ useEffect(() => {
           const currentYear = new Date().getFullYear();
           finalStaffId = `${currentYear}DEL${Date.now().toString().slice(-4)}`;
           const autoPass = cleanCustomPhone.length >= 6 ? cleanCustomPhone.slice(-6) : "del12345";
+          const passwordHash = await hashPassword(autoPass);
           const newStaffPayload = {
+            id: finalStaffId,
             staffId: finalStaffId,
             name: finalStaffName,
             mobile: finalStaffPhone,
+            phone: finalStaffPhone,
             password: autoPass,
+            passwordHash,
             role: "delivery",
+            status: "active",
+            isActive: true,
+            approvalStatus: "approved",
             masterUid: uid,
+            ownerUid: uid,
+            userId: uid,
+            shopId: uid,
             createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           };
 
           try {
-            await setDoc(doc(db, "users", uid, "staffs", finalStaffId), newStaffPayload);
-            await setDoc(doc(db, "staffs", finalStaffId), newStaffPayload);
+            await setDoc(doc(db, "users", uid, "staffs", finalStaffId), newStaffPayload, { merge: true });
+            await setDoc(doc(db, "staffs", finalStaffId), newStaffPayload, { merge: true });
+            autoCreatedCredentials = { staffId: finalStaffId, password: autoPass };
             console.log(`✅ [Dispatch] Registered delivery staff: ${finalStaffId} (${finalStaffName})`);
           } catch (regErr) {
             console.warn("⚠️ [Dispatch] Staff auto-registration notice:", regErr?.message);
@@ -477,12 +565,44 @@ useEffect(() => {
         mode: currentAppMode,
       });
 
+      let resolvedShopName = shopProfile.name || "My Store";
+      let resolvedShopAddress = shopProfile.address || "";
+      let resolvedShopPhone = shopProfile.phone || "";
+      let shopCoords = extractLatLng(shopProfile);
+
+      if (!resolvedShopAddress || !resolvedShopPhone || shopCoords.lat === null) {
+        try {
+          const shopSnap = await getDoc(doc(db, "users", uid));
+          if (shopSnap.exists()) {
+            const sData = shopSnap.data();
+            const isOrdGlobal = currentAppMode === "global" || Boolean(orderToDeliver.isGlobalMode);
+            resolvedShopName =
+              shopProfile.name ||
+              (isOrdGlobal ? sData.global_shopName || sData.globalStoreName : sData.local_shopName || sData.localStoreName) ||
+              sData.shopName ||
+              sData.storeName ||
+              resolvedShopName;
+            const rawAddr = (isOrdGlobal ? sData.global_address : sData.local_address) || sData.address || "";
+            if (!resolvedShopAddress) {
+              resolvedShopAddress = typeof rawAddr === "string" ? rawAddr : (rawAddr?.fullAddress || "");
+            }
+            if (!resolvedShopPhone) {
+              resolvedShopPhone = sData.phone || sData.mobile || "";
+            }
+            if (shopCoords.lat === null) {
+              shopCoords = extractLatLng(sData);
+            }
+          }
+        } catch (_) {}
+      }
+
       let displayItems = asArray(orderToDeliver.items);
       if (!displayItems.length && Array.isArray(orderToDeliver.orderedShops)) {
         const myShop = orderToDeliver.orderedShops.find((s) => s?.shopId === uid);
         if (myShop) displayItems = myShop.items || [];
       }
 
+      const itemCount = displayItems.reduce((sum, p) => sum + (Number(p?.qty ?? p?.quantity ?? 1) || 1), 0);
       const orderTotal = Number(
         orderToDeliver.totalAmount ??
         orderToDeliver.total ??
@@ -496,27 +616,65 @@ useEffect(() => {
         ""
       );
 
+      const deliveryAddress = asText(orderToDeliver.deliveryAddress || orderToDeliver.address || "Address not provided");
+      const customerCoords = extractLatLng(orderToDeliver);
+      const customerMapUrl =
+        asText(orderToDeliver.customerMapUrl || orderToDeliver.mapUrl) ||
+        buildGoogleMapsUrl(deliveryAddress, customerCoords.lat, customerCoords.lng);
+      const shopMapUrl = buildGoogleMapsUrl(resolvedShopAddress || resolvedShopName, shopCoords.lat, shopCoords.lng);
+      const subCol = getSubCol(currentAppMode);
+      const paymentMode = asText(orderToDeliver.paymentMode || orderToDeliver.paymentMethod || "COD").toUpperCase();
+      const paymentStatus = paymentMode === "COD" ? "collect_cash" : "paid";
+      const nowIso = new Date().toISOString();
+
       const deliveryTask = {
         id: String(orderToDeliver.id),
         orderId: String(orderToDeliver.orderId || orderToDeliver.id),
         orderDocId: String(orderToDeliver.id),
         shopId: uid,
-        shopName: shopProfile.name || "My Store",
-        shopAddress: shopProfile.address || "",
-        shopPhone: shopProfile.phone || "",
+        shopName: resolvedShopName,
+        shopAddress: resolvedShopAddress,
+        shopPhone: resolvedShopPhone,
+        shopLatitude: shopCoords.lat,
+        shopLongitude: shopCoords.lng,
+        shopMapUrl,
         customerName: asText(orderToDeliver.customerName || "Customer"),
         customerPhone: asText(orderToDeliver.customerPhone || ""),
         customerUid: customerId,
-        deliveryAddress: asText(orderToDeliver.deliveryAddress || "Address not provided"),
+        deliveryAddress,
+        deliveryLatitude: customerCoords.lat,
+        deliveryLongitude: customerCoords.lng,
+        customerMapUrl,
         items: displayItems,
+        itemCount,
         totalAmount: orderTotal,
-        paymentMode: orderToDeliver.paymentMode || "COD",
+        paymentMode,
+        paymentStatus,
         assignedStaffId: finalStaffId,
         assignedStaffName: finalStaffName,
         assignedStaffPhone: finalStaffPhone,
+        deliveryPersonId: finalStaffId,
+        deliveryPersonName: finalStaffName,
+        deliveryPersonPhone: finalStaffPhone,
         assignedDeliveryAuthUid: selectedDeliveryStaff?.authUid || "",
-        status: "assigned", // assigned -> accepted -> out_for_delivery -> delivered
+        status: "assigned", // assigned -> accepted -> collected -> on_the_way -> delivered
+        deliveryStatus: "assigned",
+        rejectionReason: "",
+        acceptedAt: null,
+        collectedAt: null,
+        onTheWayAt: null,
+        deliveredAt: null,
+        statusHistory: [
+          {
+            status: "Assigned",
+            timestamp: nowIso,
+            updatedBy: uid,
+            updatedByName: resolvedShopName,
+            notes: `Order dispatched to ${finalStaffName}`,
+          },
+        ],
         orderMode: currentAppMode || "local",
+        subCollection: subCol,
         assignedAt: serverTimestamp(),
         createdAt: orderToDeliver.createdAt || serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -529,10 +687,10 @@ useEffect(() => {
       await setDoc(doc(db, "users", uid, "delivery_orders", String(orderToDeliver.id)), deliveryTask, { merge: true });
 
       // 3. Update order in POS shop collection (local_orders or global_orders)
-      const subCol = getSubCol(currentAppMode);
       const posUpdate = {
         status: "Out For Delivery",
         deliveryStatus: "assigned",
+        deliveryRejectionReason: "",
         assignedDeliveryBoyId: finalStaffId,
         assignedDeliveryBoyName: finalStaffName,
         assignedDeliveryBoyPhone: finalStaffPhone,
@@ -554,6 +712,8 @@ useEffect(() => {
           await updateDoc(custRef, {
             status: "Out For Delivery",
             deliveryStatus: "assigned",
+            assignedDeliveryBoyId: finalStaffId,
+            deliveryBoyId: finalStaffId,
             deliveryBoyName: finalStaffName,
             deliveryBoyPhone: finalStaffPhone,
             updatedAt: serverTimestamp(),
@@ -570,9 +730,12 @@ useEffect(() => {
       });
 
       setAssignDeliveryModal(false);
+      const credMsg = autoCreatedCredentials
+        ? `\n\nDelivery App Login ID: ${autoCreatedCredentials.staffId}\nPassword: ${autoCreatedCredentials.password}`
+        : "";
       Alert.alert(
         "Order Dispatched 🛵",
-        `Order #${orderToDeliver.orderId || orderToDeliver.id} assigned to ${finalStaffName}. Details sent to Delivery App!`
+        `Order #${orderToDeliver.orderId || orderToDeliver.id} assigned to ${finalStaffName}. Order & location sent directly to Delivery App!${credMsg}`
       );
     } catch (e) {
       console.error("❌ [handleAssignDelivery Error]:", {
@@ -658,17 +821,7 @@ useEffect(() => {
     });
   };
 
-  const sendDeliveryWhatsAppMessage = (order, staffPhone, staffName) => {
-    if (!staffPhone) return;
-    const cleanPhone = staffPhone.replace(/\D/g, "");
-    const msg = `🛵 *NEW DELIVERY ASSIGNED* 🛵\n\n*Order ID:* #${order.orderId || order.id}\n*Customer:* ${order.customerName || "Customer"}\n*Phone:* ${order.customerPhone}\n*Delivery Address:* ${order.deliveryAddress}\n*Amount to Collect:* ₹${order.totalAmount || order.total || 0} (${order.paymentMode || 'COD'})\n\n📍 *Google Maps Navigation:*\nhttps://maps.google.com/?q=${encodeURIComponent(order.deliveryAddress)}\n\n*Pickup from:* ${shopProfile.name}, ${shopProfile.address}`;
-    const url = `whatsapp://send?phone=${cleanPhone.length === 10 ? "91" + cleanPhone : cleanPhone}&text=${encodeURIComponent(msg)}`;
-    Linking.openURL(url).catch(() => {
-      Linking.openURL(`https://wa.me/${cleanPhone.length === 10 ? "91" + cleanPhone : cleanPhone}?text=${encodeURIComponent(msg)}`);
-    });
-  };
-
-    const nextStatus = (current, lastStatus) => {
+  const nextStatus = (current, lastStatus) => {
     const status = current === "Pending" ? lastStatus : current;
     switch (status) {
       case "Pending Verification": return "Accepted";
@@ -896,7 +1049,17 @@ useEffect(() => {
                   {item.deliveryStatus === "rejected" 
                     ? `Rejected by: ${item.assignedDeliveryBoyName}` 
                     : `Delivery Boy: ${item.assignedDeliveryBoyName}`}
-                  {item.deliveryStatus === "accepted" ? " (Accepted)" : item.deliveryStatus === "assigned" ? " (Dispatched)" : ""}
+                  {item.deliveryStatus === "accepted"
+                    ? " (Accepted)"
+                    : item.deliveryStatus === "collected"
+                    ? " (Picked Up)"
+                    : item.deliveryStatus === "on_the_way"
+                    ? " (On the Way)"
+                    : item.deliveryStatus === "delivered"
+                    ? " (Delivered)"
+                    : item.deliveryStatus === "assigned"
+                    ? " (Dispatched to App)"
+                    : ""}
                 </Text>
                 {item.assignedDeliveryBoyPhone ? (
                   <Text style={{ fontSize: 11, color: "#64748b" }}>
@@ -1114,9 +1277,19 @@ useEffect(() => {
       {/* List */}
       <FlatList
         data={filteredOrders}
+        key={`orders-cols-${orderCols}`}
+        numColumns={orderCols}
+        columnWrapperStyle={orderCols > 1 ? { gap: 12 } : undefined}
         keyExtractor={item => String(item.id)}
-        renderItem={renderItem}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
+        renderItem={({ item }) => (
+          <View style={orderCols > 1 ? { flex: 1 } : undefined}>
+            {renderItem({ item })}
+          </View>
+        )}
+        contentContainerStyle={[
+          { paddingHorizontal: 16, paddingBottom: 40 },
+          contentMaxWidth && { maxWidth: contentMaxWidth, width: "100%", alignSelf: "center" },
+        ]}
         showsVerticalScrollIndicator={false}
         ListEmptyComponent={
           <View style={styles.emptyBox}>
@@ -1279,17 +1452,6 @@ useEffect(() => {
                     </Text>
                   )}
                 </TouchableOpacity>
-
-                {/* Share to WhatsApp option */}
-                {(customDeliveryBoyPhone || selectedDeliveryStaff?.mobile) ? (
-                  <TouchableOpacity
-                    style={[styles.modalActionBtn, { backgroundColor: "#25d366", marginTop: 8, paddingVertical: 12 }]}
-                    onPress={() => sendDeliveryWhatsAppMessage(orderToDeliver, selectedDeliveryStaff?.mobile || customDeliveryBoyPhone, selectedDeliveryStaff?.name || customDeliveryBoyName)}
-                  >
-                    <Icon name="whatsapp" size={18} color="#fff" style={{ marginRight: 6 }} />
-                    <Text style={styles.btnText}>Share Address to Delivery Boy WhatsApp</Text>
-                  </TouchableOpacity>
-                ) : null}
               </ScrollView>
             )}
           </View>

@@ -23,8 +23,36 @@ import {
   updateDoc,
 } from "firebase/firestore";
 import Icon from "react-native-vector-icons/MaterialCommunityIcons";
+import { hashPassword } from "../utils/cryptoUtils";
 
 const ROLE_OPTIONS = [
+  {
+    id: "finance_manager",
+    label: "Finance Manager",
+    icon: "briefcase-check",
+    badge: "💼 Finance",
+    color: "#0f766e",
+    bgColor: "#ccfbf1",
+    desc: "Full financial dashboard, P&L, expense approvals, suppliers & budgets",
+  },
+  {
+    id: "accountant",
+    label: "Accountant",
+    icon: "calculator-variant",
+    badge: "🧮 Accountant",
+    color: "#1d4ed8",
+    bgColor: "#dbeafe",
+    desc: "Records income/expenses, payments & reconciles cash/bank accounts",
+  },
+  {
+    id: "cashier",
+    label: "Cashier",
+    icon: "cash-register",
+    badge: "🧾 Cashier",
+    color: "#7c3aed",
+    bgColor: "#ede9fe",
+    desc: "POS counter billing, cash sessions & customer checkout",
+  },
   {
     id: "waiter",
     label: "Waiter / Captain",
@@ -157,7 +185,10 @@ export default function StaffCreationScreen({ navigation }) {
     const masterUid = auth?.currentUser?.uid;
     const currentYear = new Date().getFullYear();
     let prefix = "EMP";
-    if (role === "waiter") prefix = "WTR";
+    if (role === "finance_manager") prefix = "FIN";
+    else if (role === "accountant") prefix = "ACC";
+    else if (role === "cashier") prefix = "CSH";
+    else if (role === "waiter") prefix = "WTR";
     else if (role === "kitchen") prefix = "KIT";
     else if (role === "delivery") prefix = "DEL";
 
@@ -186,7 +217,11 @@ export default function StaffCreationScreen({ navigation }) {
   if (
     userRole === "employee" ||
     userRole === "waiter" ||
-    userRole === "kitchen"
+    userRole === "kitchen" ||
+    userRole === "finance_manager" ||
+    userRole === "accountant" ||
+    userRole === "cashier" ||
+    userRole === "delivery"
   ) {
     return (
       <SafeAreaView
@@ -251,7 +286,10 @@ export default function StaffCreationScreen({ navigation }) {
       if (!finalStaffId) {
         const currentYear = new Date().getFullYear();
         let prefix = "EMP";
-        if (selectedRole === "waiter") prefix = "WTR";
+        if (selectedRole === "finance_manager") prefix = "FIN";
+        else if (selectedRole === "accountant") prefix = "ACC";
+        else if (selectedRole === "cashier") prefix = "CSH";
+        else if (selectedRole === "waiter") prefix = "WTR";
         else if (selectedRole === "kitchen") prefix = "KIT";
         else if (selectedRole === "delivery") prefix = "DEL";
 
@@ -269,14 +307,24 @@ export default function StaffCreationScreen({ navigation }) {
         finalPassword = generatePassword();
       }
 
+      const pwdHash = await hashPassword(finalPassword);
       const staffData = {
         staffId: finalStaffId,
+        id: finalStaffId,
         name: name.trim(),
         mobile: mobile.trim(),
         address: address.trim(),
         password: finalPassword,
-        role: selectedRole, // "waiter" | "kitchen" | "employee"
+        passwordHash: pwdHash,
+        role: selectedRole,
+        status: "active",
+        isActive: true,
+        approvalStatus: "approved",
+        approvalLimit: selectedRole === "finance_manager" ? 50000 : 0,
+        authorizedTerminalIds: ["all"],
         masterUid,
+        ownerUid: masterUid,
+        shopId: masterUid,
         createdAt: new Date(),
       };
 
@@ -354,6 +402,7 @@ export default function StaffCreationScreen({ navigation }) {
         mobile: editMobile.trim(),
         address: editAddress.trim(),
         password: editPassword.trim(),
+        passwordHash: await hashPassword(editPassword.trim()),
         role: editRole,
       };
 
@@ -417,25 +466,31 @@ export default function StaffCreationScreen({ navigation }) {
                 }}
                 activeOpacity={0.8}
               >
-                <View
-                  style={[
-                    styles.roleIconWrap,
-                    {
-                      backgroundColor: isSelected ? opt.color : "#e2e8f0",
-                    },
-                  ]}
-                >
-                  <Icon
-                    name={opt.icon}
-                    size={20}
-                    color={isSelected ? "#ffffff" : "#64748b"}
-                  />
+                <View style={styles.roleCardTopRow}>
+                  <View
+                    style={[
+                      styles.roleIconWrap,
+                      {
+                        backgroundColor: isSelected ? opt.color : "#e2e8f0",
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={opt.icon}
+                      size={18}
+                      color={isSelected ? "#ffffff" : "#64748b"}
+                    />
+                  </View>
+                  {isSelected && (
+                    <Icon name="check-circle" size={18} color={opt.color} />
+                  )}
                 </View>
                 <Text
                   style={[
                     styles.roleCardLabel,
                     isSelected && { color: opt.color, fontWeight: "800" },
                   ]}
+                  numberOfLines={1}
                 >
                   {opt.label}
                 </Text>
@@ -771,7 +826,13 @@ export default function StaffCreationScreen({ navigation }) {
                     },
                   ]}
                 >
-                  {createdStaffInfo.role === "waiter"
+                  {createdStaffInfo.role === "finance_manager"
+                    ? "💼 Finance Manager"
+                    : createdStaffInfo.role === "accountant"
+                    ? "🧮 Accountant"
+                    : createdStaffInfo.role === "cashier"
+                    ? "🧾 Cashier"
+                    : createdStaffInfo.role === "waiter"
                     ? "🍽️ Waiter / Captain"
                     : createdStaffInfo.role === "kitchen"
                     ? "👨‍🍳 Kitchen Staff"
@@ -813,28 +874,28 @@ export default function StaffCreationScreen({ navigation }) {
 
             {/* ROLE PICKER IN EDIT */}
             <Text style={[styles.fieldLabel, { marginBottom: 6 }]}>Role:</Text>
-            <View style={[styles.rolePickerContainer, { marginBottom: 12 }]}>
+            <View style={styles.editRolePickerContainer}>
               {ROLE_OPTIONS.map((opt) => {
                 const isSelected = editRole === opt.id;
                 return (
                   <TouchableOpacity
                     key={opt.id}
                     style={[
-                      styles.roleCard,
-                      { padding: 8 },
+                      styles.editRoleChip,
                       isSelected && {
                         borderColor: opt.color,
                         backgroundColor: opt.bgColor,
                       },
                     ]}
                     onPress={() => setEditRole(opt.id)}
+                    activeOpacity={0.8}
                   >
                     <Text
                       style={[
-                        styles.roleCardLabel,
-                        { fontSize: 11 },
+                        styles.editRoleChipText,
                         isSelected && { color: opt.color, fontWeight: "800" },
                       ]}
+                      numberOfLines={1}
                     >
                       {opt.badge}
                     </Text>
@@ -947,38 +1008,75 @@ const styles = StyleSheet.create({
   },
   rolePickerContainer: {
     flexDirection: "row",
-    gap: 10,
-    marginBottom: 16,
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    marginBottom: 12,
   },
   roleCard: {
-    flex: 1,
+    width: "48.5%",
     backgroundColor: "#ffffff",
     borderWidth: 1.5,
     borderColor: "#e2e8f0",
-    borderRadius: 12,
-    padding: 10,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 10,
+    alignItems: "flex-start",
+    shadowColor: "#0f172a",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.04,
+    shadowRadius: 3,
+    elevation: 1,
+  },
+  roleCardTopRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
     alignItems: "center",
+    width: "100%",
+    marginBottom: 8,
   },
   roleIconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     justifyContent: "center",
     alignItems: "center",
-    marginBottom: 6,
   },
   roleCardLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#1e293b",
+    textAlign: "left",
+    marginBottom: 3,
+  },
+  roleCardDesc: {
+    fontSize: 11,
+    color: "#64748b",
+    textAlign: "left",
+    lineHeight: 15,
+  },
+  editRolePickerContainer: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    marginBottom: 12,
+  },
+  editRoleChip: {
+    width: "48.5%",
+    backgroundColor: "#ffffff",
+    borderWidth: 1.5,
+    borderColor: "#e2e8f0",
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    marginBottom: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  editRoleChipText: {
     fontSize: 12,
     fontWeight: "700",
     color: "#475569",
     textAlign: "center",
-  },
-  roleCardDesc: {
-    fontSize: 10,
-    color: "#94a3b8",
-    textAlign: "center",
-    marginTop: 3,
-    lineHeight: 12,
   },
   input: {
     backgroundColor: "#fff",

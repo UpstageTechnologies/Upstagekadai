@@ -1,27 +1,36 @@
+/* eslint-env node, jest */
 import crypto from "crypto";
+import { auth } from "../src/utils/firebaseConfig";
 import {
   createSubscriptionOrder,
   verifySubscriptionPayment,
 } from "../src/services/subscriptionPaymentService";
-import {
-  PLAN_NAMES,
-  PLAN_CONFIG,
-  calculateNewExpiry,
-  getPlanLimits,
-} from "../src/utils/subscriptionService";
+import { PLAN_CONFIG } from "../src/utils/subscriptionService";
 
-// Mock Firebase Auth in src/utils/firebaseConfig
-const mockGetIdToken = jest.fn();
+// Mock Firebase in src/utils/firebaseConfig
+const mockCallableCreateOrder = jest.fn();
+const mockCallableVerifyPayment = jest.fn();
+
+jest.mock("firebase/functions", () => ({
+  getFunctions: jest.fn((app, region) => ({ app, region: region || "us-central1" })),
+  httpsCallable: jest.fn((functionsInstance, functionName) => {
+    if (functionName === "createSubscriptionOrder") return mockCallableCreateOrder;
+    if (functionName === "verifySubscriptionPayment") return mockCallableVerifyPayment;
+    return jest.fn();
+  }),
+}));
+
 jest.mock("../src/utils/firebaseConfig", () => ({
+  app: { name: "[DEFAULT]" },
   auth: {
     currentUser: {
       uid: "USER_TEST_123",
       email: "test@upstage.com",
       phoneNumber: "+919876543210",
-      getIdToken: () => mockGetIdToken(),
     },
   },
   db: {},
+  functions: { region: "us-central1" },
 }));
 
 describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Security Tests", () => {
@@ -33,8 +42,6 @@ describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Secu
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockGetIdToken.mockResolvedValue("mock_firebase_id_token_xyz");
-    global.fetch = jest.fn();
   });
 
   // =========================================================================
@@ -592,8 +599,8 @@ describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Secu
     expect(user.userPlan).toBe("Pro");
     expect(user.subscriptionPlan).toBe("Pro");
     expect(user.subscriptionActive).toBe(true);
-    expect(user.inventoryLimit).toBe(-1); // Unlimited
-    expect(user.purchaseLimit).toBe(-1);  // Unlimited
+    expect(user.inventoryLimit).toBe(200);
+    expect(user.purchaseLimit).toBe(200);
     expect(user.reportLimitMonths).toBe(-1); // Unlimited
     expect(user.lastPaymentId).toBe(paymentId);
     expect(user.lastOrderId).toBe(orderId);
@@ -711,53 +718,82 @@ describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Secu
   // CLIENT SERVICE: createSubscriptionOrder & verifySubscriptionPayment
   // =========================================================================
   describe("Client subscriptionPaymentService Unit Tests", () => {
-    test("createSubscriptionOrder: calls cloud function with auth token and returns order data", async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        text: async () =>
-          JSON.stringify({
-            result: {
-              orderId: "order_test_999",
-              amount: 49900,
-              currency: "INR",
-              keyId: PLATFORM_KEY_ID,
-              plan: "Premium",
-              cycle: "monthly",
-            },
-          }),
+    test("createSubscriptionOrder: rejects if user is not authenticated", async () => {
+      const origUser = auth.currentUser;
+      auth.currentUser = null;
+      await expect(createSubscriptionOrder({ plan: "Premium", cycle: "monthly" })).rejects.toThrow(
+        "No authenticated user found. Please sign in to continue."
+      );
+      auth.currentUser = origUser;
+    });
+
+    test("createSubscriptionOrder: rejects if plan is missing", async () => {
+      await expect(createSubscriptionOrder({})).rejects.toThrow("Subscription plan is required.");
+    });
+
+    test("createSubscriptionOrder: invokes httpsCallable with correct parameters and returns order data", async () => {
+      mockCallableCreateOrder.mockResolvedValueOnce({
+        data: {
+          orderId: "order_test_999",
+          amount: 49900,
+          currency: "INR",
+          keyId: PLATFORM_KEY_ID,
+          plan: "Premium",
+          cycle: "monthly",
+        },
       });
 
       const res = await createSubscriptionOrder({ plan: "Premium", cycle: "monthly" });
 
+      expect(mockCallableCreateOrder).toHaveBeenCalledWith({
+        plan: "Premium",
+        cycle: "monthly",
+      });
       expect(res.orderId).toBe("order_test_999");
       expect(res.amount).toBe(49900);
       expect(res.keyId).toBe(PLATFORM_KEY_ID);
-      expect(global.fetch).toHaveBeenCalledWith(
-        "https://us-central1-scaner-billing.cloudfunctions.net/createSubscriptionOrder",
-        expect.objectContaining({
-          method: "POST",
-          headers: expect.objectContaining({
-            Authorization: "Bearer mock_firebase_id_token_xyz",
-          }),
-        })
-      );
+      expect(res.plan).toBe("Premium");
+      expect(res.cycle).toBe("monthly");
     });
 
-    test("verifySubscriptionPayment: calls cloud function and returns verification response", async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        text: async () =>
-          JSON.stringify({
-            result: {
-              success: true,
-              status: "ACTIVATED",
-              orderId: "order_test_999",
-              paymentId: "pay_test_999",
-              plan: "Premium",
-              cycle: "monthly",
-              expiry: NOW + 30 * ONE_DAY_MS,
-            },
-          }),
+    test("verifySubscriptionPayment: rejects if user is not authenticated", async () => {
+      const origUser = auth.currentUser;
+      auth.currentUser = null;
+      await expect(
+        verifySubscriptionPayment({
+          orderId: "order_test_999",
+          paymentId: "pay_test_999",
+          signature: "sig_abc_123",
+        })
+      ).rejects.toThrow("No authenticated user found. Please sign in to continue.");
+      auth.currentUser = origUser;
+    });
+
+    test("verifySubscriptionPayment: rejects if required parameters are missing", async () => {
+      await expect(
+        verifySubscriptionPayment({ paymentId: "pay_1", signature: "sig_1" })
+      ).rejects.toThrow("Order ID is required for verification.");
+
+      await expect(
+        verifySubscriptionPayment({ orderId: "ord_1", signature: "sig_1" })
+      ).rejects.toThrow("Payment ID is required for verification.");
+
+      await expect(
+        verifySubscriptionPayment({ orderId: "ord_1", paymentId: "pay_1" })
+      ).rejects.toThrow("Payment signature is required for verification.");
+    });
+
+    test("verifySubscriptionPayment: invokes httpsCallable and returns verification response", async () => {
+      mockCallableVerifyPayment.mockResolvedValueOnce({
+        data: {
+          success: true,
+          status: "ACTIVATED",
+          orderId: "order_test_999",
+          paymentId: "pay_test_999",
+          plan: "Premium",
+          cycle: "monthly",
+          expiry: NOW + 30 * ONE_DAY_MS,
+        },
       });
 
       const res = await verifySubscriptionPayment({
@@ -766,29 +802,21 @@ describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Secu
         signature: "sig_abc_123",
       });
 
+      expect(mockCallableVerifyPayment).toHaveBeenCalledWith({
+        orderId: "order_test_999",
+        paymentId: "pay_test_999",
+        signature: "sig_abc_123",
+      });
       expect(res.success).toBe(true);
       expect(res.status).toBe("ACTIVATED");
-      expect(global.fetch).toHaveBeenCalledWith(
-        "https://us-central1-scaner-billing.cloudfunctions.net/verifySubscriptionPayment",
-        expect.objectContaining({
-          method: "POST",
-          headers: expect.objectContaining({
-            Authorization: "Bearer mock_firebase_id_token_xyz",
-          }),
-        })
-      );
+      expect(res.orderId).toBe("order_test_999");
+      expect(res.paymentId).toBe("pay_test_999");
     });
 
     test("verifySubscriptionPayment: throws meaningful error on server rejection", async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: false,
-        text: async () =>
-          JSON.stringify({
-            error: {
-              message: "Payment signature verification failed.",
-            },
-          }),
-      });
+      mockCallableVerifyPayment.mockRejectedValueOnce(
+        new Error("Payment signature verification failed.")
+      );
 
       await expect(
         verifySubscriptionPayment({
@@ -797,6 +825,67 @@ describe("Upstage POS – Live Razorpay Subscription Backend Architecture & Secu
           signature: "forged_sig",
         })
       ).rejects.toThrow("Payment signature verification failed.");
+    });
+
+    test("firebaseConfig: initializes Cloud Functions with explicit HTTPS origin instead of bare region", () => {
+      jest.isolateModules(() => {
+        jest.unmock("../src/utils/firebaseConfig");
+        jest.doMock("firebase/app", () => ({
+          initializeApp: jest.fn(() => ({ name: "[DEFAULT]", options: { projectId: "scaner-billing" } })),
+          getApps: jest.fn(() => []),
+        }));
+        jest.doMock("firebase/auth", () => ({
+          initializeAuth: jest.fn(() => ({ currentUser: null })),
+          getReactNativePersistence: jest.fn(() => ({})),
+          getAuth: jest.fn(() => ({ currentUser: null })),
+        }));
+        jest.doMock("@react-native-async-storage/async-storage", () => ({}));
+        jest.doMock("firebase/firestore", () => ({
+          getFirestore: jest.fn(() => ({})),
+        }));
+        jest.doMock("firebase/storage", () => ({
+          getStorage: jest.fn(() => ({})),
+        }));
+
+        const { getFunctions } = require("firebase/functions");
+        const cfg = require("../src/utils/firebaseConfig");
+        expect(cfg.FUNCTIONS_BASE_URL).toBe(
+          "https://us-central1-scaner-billing.cloudfunctions.net"
+        );
+        expect(getFunctions).toHaveBeenCalledWith(
+          expect.anything(),
+          "https://us-central1-scaner-billing.cloudfunctions.net"
+        );
+        expect(cfg.functions.region).toBe(
+          "https://us-central1-scaner-billing.cloudfunctions.net"
+        );
+      });
+    });
+
+    test("createSubscriptionOrder: waits for authStateReady when currentUser is initially null", async () => {
+      const origUser = auth.currentUser;
+      const hydratedUser = { uid: "USER_HYDRATED_123", email: "hydrated@upstage.com" };
+      auth.currentUser = null;
+      auth.authStateReady = jest.fn(async () => {
+        auth.currentUser = hydratedUser;
+      });
+      mockCallableCreateOrder.mockResolvedValueOnce({
+        data: {
+          orderId: "order_hydrated_1",
+          amount: 29900,
+          currency: "INR",
+          keyId: PLATFORM_KEY_ID,
+          plan: "Partner",
+          cycle: "monthly",
+        },
+      });
+
+      const res = await createSubscriptionOrder({ plan: "Partner", cycle: "monthly" });
+      expect(auth.authStateReady).toHaveBeenCalledTimes(1);
+      expect(res.orderId).toBe("order_hydrated_1");
+
+      delete auth.authStateReady;
+      auth.currentUser = origUser;
     });
   });
 });

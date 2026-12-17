@@ -8,7 +8,7 @@ import { PermissionsAndroid, Platform } from "react-native";
 
 import {
   doc,
-  updateDoc,
+  setDoc,
 } from "firebase/firestore";
 
 import { db } from "./firebaseConfig";
@@ -165,11 +165,13 @@ export async function saveSellerFCMToken(uid) {
     const sellerRef =
       doc(db, "users", uid);
 
-    await updateDoc(
+    await setDoc(
       sellerRef,
       {
         fcmToken: token,
-      }
+        fcmTokenUpdatedAt: new Date().toISOString(),
+      },
+      { merge: true }
     );
 
     console.log(
@@ -260,11 +262,13 @@ function registerSellerTokenRefresh(
           const sellerRef =
             doc(db, "users", uid);
 
-          await updateDoc(
+          await setDoc(
             sellerRef,
             {
               fcmToken: newToken,
-            }
+              fcmTokenUpdatedAt: new Date().toISOString(),
+            },
+            { merge: true }
           );
 
           console.log(

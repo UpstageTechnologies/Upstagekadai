@@ -129,6 +129,15 @@ export default function SubscriptionScreen({ navigation }) {
       isPopular: false
     },
     {
+      name: "Partner",
+      price: "299",
+      days: 30,
+      color: PLAN_CONFIG[PLAN_NAMES.PARTNER].color,
+      cycle: "monthly",
+      features: PLAN_CONFIG[PLAN_NAMES.PARTNER].features,
+      isPopular: false
+    },
+    {
       name: "Premium",
       price: "499",
       days: 30,
@@ -272,7 +281,7 @@ export default function SubscriptionScreen({ navigation }) {
       return;
     }
 
-    // 4. Handle Paid Plans (Premium & Pro) via Razorpay Server-Side Architecture
+    // 4. Handle Paid Plans (Partner, Premium & Pro) via Razorpay Server-Side Architecture
     if (!RazorpayCheckout || typeof RazorpayCheckout.open !== "function") {
       Alert.alert("Payment Gateway Error", "Razorpay is currently unavailable on this device. Please try again.");
       setIsProcessing(false);
@@ -293,9 +302,9 @@ export default function SubscriptionScreen({ navigation }) {
         throw new Error("Failed to initialize server-side payment order.");
       }
 
-      const userEmail = auth.currentUser?.email || userData?.email || "";
-      const userPhone = userData?.phone || userData?.mobile || auth.currentUser?.phoneNumber || "";
-      const shopDisplayName = userData?.shopName || userData?.businessName || "UpstageKadai";
+      const userEmail = String(auth.currentUser?.email || userData?.email || "").trim();
+      const userPhone = String(userData?.phone || userData?.mobile || auth.currentUser?.phoneNumber || "").replace(/\s+/g, "");
+      const shopDisplayName = String(userData?.shopName || userData?.businessName || "UpstageKadai").trim() || "UpstageKadai";
 
       // Step 2: Open Razorpay Checkout using the returned LIVE Key ID and order ID
       const options = {
@@ -308,7 +317,7 @@ export default function SubscriptionScreen({ navigation }) {
         prefill: {
           email: userEmail,
           contact: userPhone,
-          name: userData?.ownerName || shopDisplayName,
+          name: String(userData?.ownerName || shopDisplayName),
         },
         theme: {
           color: plan.color,
@@ -380,7 +389,11 @@ export default function SubscriptionScreen({ navigation }) {
       if (isCancelled) {
         Alert.alert("Payment Cancelled", "Payment checkout was cancelled.");
       } else {
-        const errorMsg = error?.description || error?.message || "Transaction could not be completed. Please try again.";
+        const errorMsg =
+          error?.description ||
+          error?.error?.description ||
+          error?.message ||
+          "Transaction could not be completed. Please try again.";
         Alert.alert("Payment Failed ❌", errorMsg);
       }
     } finally {
@@ -530,7 +543,7 @@ export default function SubscriptionScreen({ navigation }) {
                   <Text style={[styles.planDuration, { color: theme.subText || "#64748b" }]}>{plan.days} Days Access</Text>
                 </View>
                 <View style={[styles.iconContainer, { backgroundColor: plan.color + "1A" }]}>
-                  <Icon name={plan.name === "Pro" ? "crown" : plan.name === "Premium" ? "diamond-stone" : "shield-check"} size={26} color={plan.color} />
+                  <Icon name={plan.name === "Pro" ? "crown" : plan.name === "Premium" ? "diamond-stone" : plan.name === "Partner" ? "handshake" : "shield-check"} size={26} color={plan.color} />
                 </View>
               </View>
 

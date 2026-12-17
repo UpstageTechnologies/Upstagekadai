@@ -19,11 +19,11 @@ android {
     namespace "com.myshopapp"
 
     defaultConfig {
-        applicationId "com.myshopapp"
+        applicationId "com.kadaiapp"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 27
-        versionName "1.0.26"
+        versionCode 28
+        versionName "1.0.27"
     }
 
     buildFeatures {

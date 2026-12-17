@@ -7,6 +7,7 @@ import {
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
+import { getFunctions } from "firebase/functions";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCa0MF38J0Zyjjn26mhFEqifzHKOM2r3lI",
@@ -37,3 +38,8 @@ export { auth };
 
 export const db = getFirestore(app);
 export const storage = getStorage(app);
+export const FUNCTIONS_REGION = "us-central1";
+export const FUNCTIONS_BASE_URL = `https://${FUNCTIONS_REGION}-${firebaseConfig.projectId}.cloudfunctions.net`;
+// Pass full Cloud Functions origin instead of bare region string because React Native's URL
+// polyfill parses "us-central1" without throwing, causing @firebase/functions to resolve "/<fn>".
+export const functions = getFunctions(app, FUNCTIONS_BASE_URL);

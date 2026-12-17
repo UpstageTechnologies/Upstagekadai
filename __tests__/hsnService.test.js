@@ -4,10 +4,12 @@ import {
   getHSNDescription,
   searchHSNByProductDetails,
   suggestHSNCode,
+  resolveOrCreateHSN,
   isOnlineSourceConfigured,
   configureOnlineSource,
   getHSNEntry,
   deriveCategoryFromHSN,
+  extractSubcategoryItemsFromDescription,
   matchProductSearch,
 } from '../src/services/hsnService';
 
@@ -285,6 +287,76 @@ describe('HSN Code and Classification Service Tests', () => {
 
       expect(matchProductSearch(product, 'jocky underware')).toBe(true);
       expect(matchProductSearch(product, 'jockey boxi')).toBe(true);
+    });
+  });
+
+  describe('7. Universal HSN & Subcategory Auto-Creation (resolveOrCreateHSN)', () => {
+    test('Resolves HSN and category/subcategory for regional spelling "karupati mitai sweet"', async () => {
+      const result = await resolveOrCreateHSN({
+        productName: 'karupati mitai sweet',
+      });
+
+      expect(result).not.toBeNull();
+      expect(result.hsnCode).toBe('17049090');
+      expect(validateHSNCode(result.hsnCode).isValid).toBe(true);
+      expect(result.mainCategory).toBe('Sweets & Confectionery');
+      expect(result.subcategory).toBe('Traditional Sweets');
+      expect(result.description).toBeTruthy();
+    });
+
+    test('Always resolves or creates a valid HSN code and subcategory for any product', async () => {
+      const samples = [
+        { productName: 'Special Mango Pickle Jar' },
+        { productName: 'Plastic Water Bucket' },
+        { productName: 'Zebra Custom Handmade Craft' },
+      ];
+
+      for (const sample of samples) {
+        const result = await resolveOrCreateHSN(sample);
+        expect(result).not.toBeNull();
+        expect(validateHSNCode(result.hsnCode).isValid).toBe(true);
+        expect(result.mainCategory).toBeTruthy();
+        expect(result.subcategory).toBeTruthy();
+        expect(result.description).toBeTruthy();
+      }
+    });
+  });
+
+  describe('8. HSN Description to Subcategory Extraction', () => {
+    test('Splits comma-separated HSN description items and formats them cleanly', () => {
+      const items = extractSubcategoryItemsFromDescription(
+        'Namkeen, mixtures, bhujia, chivda, savory snacks'
+      );
+      expect(items).toEqual([
+        'Namkeen',
+        'Mixtures',
+        'Bhujia',
+        'Chivda',
+        'Savory snacks',
+      ]);
+    });
+
+    test('Preserves commas inside parentheses without splitting parenthetical details', () => {
+      const items = extractSubcategoryItemsFromDescription(
+        'Yogurt, Curd (Dahi, Lassi), Buttermilk'
+      );
+      expect(items).toEqual([
+        'Yogurt',
+        'Curd (Dahi, Lassi)',
+        'Buttermilk',
+      ]);
+    });
+
+    test('Deduplicates case-insensitively and ignores generic catch-all fallback text', () => {
+      expect(
+        extractSubcategoryItemsFromDescription('Biscuits, biscuits, Cookies')
+      ).toEqual(['Biscuits', 'Cookies']);
+      expect(
+        extractSubcategoryItemsFromDescription(
+          'Zebra Craft - General retail goods and miscellaneous articles'
+        )
+      ).toEqual([]);
+      expect(extractSubcategoryItemsFromDescription('')).toEqual([]);
     });
   });
 });

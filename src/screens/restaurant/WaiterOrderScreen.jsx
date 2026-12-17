@@ -32,6 +32,7 @@ import {
 import { auth, db } from "../../utils/firebaseConfig";
 import { getSession, saveSession, clearSession } from "../../utils/session";
 import { useTheme } from "../../theme/ThemeContext";
+import { useResponsiveLayout } from "../../utils/responsive";
 
 const QUICK_TABLES = [
   "Table 1",
@@ -72,7 +73,20 @@ const CATEGORY_META = {
 
 export default function WaiterOrderScreen({ navigation }) {
   const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const {
+    isLandscape,
+    isCompact,
+    isShortLandscape,
+    isTablet,
+    isPosSplit,
+    isWide15Inch,
+    sidebarWidth,
+    billPanelWidth,
+    posGridColumns,
+    listColumns,
+    contentMaxWidth,
+    modalMaxWidth,
+  } = useResponsiveLayout();
 
   const themeContext = useTheme() || {};
   const theme = themeContext.theme || {};
@@ -526,6 +540,10 @@ export default function WaiterOrderScreen({ navigation }) {
     );
   }
 
+  const sidebarItemWidth = Math.max(60, sidebarWidth - 14);
+  const avatarSize = isPosSplit ? 52 : isCompact ? 42 : 48;
+  const cardImgHeight = isWide15Inch ? 104 : isPosSplit ? 92 : isShortLandscape ? 72 : isCompact ? 74 : 82;
+
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: darkMode ? theme.background : "#f8fafc" }]}>
       <StatusBar
@@ -533,33 +551,50 @@ export default function WaiterOrderScreen({ navigation }) {
         backgroundColor={darkMode ? theme.background : "#ffffff"}
       />
 
-      {/* TOP HEADER (Matching Image 1) */}
-      <View style={[styles.header, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
-        <View style={styles.headerLeft}>
-          <View style={styles.waiterIconBadge}>
-            <Icon name="silverware-fork-knife" size={17} color="#ffffff" />
+      {/* TOP HEADER */}
+      <View
+        style={[
+          styles.header,
+          {
+            paddingTop:
+              (Platform.OS === "android" ? StatusBar.currentHeight || 24 : 10) +
+              (isShortLandscape ? 4 : 8),
+          },
+          isShortLandscape && { paddingBottom: 6 },
+          isCompact && { paddingHorizontal: 10 },
+          { backgroundColor: darkMode ? theme.card : "#ffffff" },
+        ]}
+      >
+        <View style={[styles.headerLeft, { minWidth: 0, marginRight: 8 }]}>
+          <View style={[styles.waiterIconBadge, isCompact && { width: 30, height: 30, marginRight: 7 }]}>
+            <Icon name="silverware-fork-knife" size={isCompact ? 15 : 17} color="#ffffff" />
           </View>
-          <View>
+          <View style={{ flex: 1, minWidth: 0 }}>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Icon name="silverware-fork-knife" size={16} color="#16a34a" style={{ marginRight: 6 }} />
+              <Icon name="silverware-fork-knife" size={isCompact ? 14 : 16} color="#16a34a" style={{ marginRight: 5 }} />
               <Text
-                style={[styles.headerShopName, { color: darkMode ? theme.text : "#1e293b" }]}
+                style={[
+                  styles.headerShopName,
+                  isCompact && { fontSize: 14 },
+                  { color: darkMode ? theme.text : "#1e293b", flexShrink: 1 },
+                ]}
                 numberOfLines={1}
               >
                 {shopName}
               </Text>
             </View>
-            <Text style={styles.headerSub}>
+            <Text style={[styles.headerSub, isCompact && { fontSize: 10 }]} numberOfLines={1}>
               Server: <Text style={{ fontWeight: "700", color: "#16a34a" }}>{waiterName}</Text> {waiterId ? `(${waiterId})` : ""}
             </Text>
           </View>
         </View>
 
-        <View style={styles.headerRight}>
-          {/* Live Orders (KOT) Shortcut with Ready / Active Badge (Matching Image 1's table orders button) */}
+        <View style={[styles.headerRight, isCompact && { gap: 5 }]}>
+          {/* Live Orders (KOT) Shortcut with Ready / Active Badge */}
           <TouchableOpacity
             style={[
               styles.headerIconBtn,
+              isCompact && styles.headerIconBtnCompact,
               { backgroundColor: activeTab === "live_kot" ? "#16a34a" : "#dbeafe" },
             ]}
             onPress={() => setActiveTab((curr) => (curr === "live_kot" ? "take_order" : "live_kot"))}
@@ -567,7 +602,7 @@ export default function WaiterOrderScreen({ navigation }) {
           >
             <Icon
               name="silverware-fork-knife"
-              size={20}
+              size={isCompact ? 17 : 20}
               color={activeTab === "live_kot" ? "#ffffff" : "#1d4ed8"}
             />
             {readyOrdersCount > 0 ? (
@@ -585,6 +620,7 @@ export default function WaiterOrderScreen({ navigation }) {
           <TouchableOpacity
             style={[
               styles.tabHeaderPill,
+              isCompact && { paddingHorizontal: 8, paddingVertical: 6 },
               { backgroundColor: activeTab === "live_kot" ? "#dcfce7" : "#ffedd5" },
             ]}
             onPress={() => setActiveTab((curr) => (curr === "live_kot" ? "take_order" : "live_kot"))}
@@ -608,7 +644,7 @@ export default function WaiterOrderScreen({ navigation }) {
 
           {/* Logout Shortcut */}
           <TouchableOpacity
-            style={[styles.headerIconBtn, { backgroundColor: "#fee2e2" }]}
+            style={[styles.headerIconBtn, isCompact && styles.headerIconBtnCompact, { backgroundColor: "#fee2e2" }]}
             onPress={handleLogout}
             activeOpacity={0.7}
           >
@@ -618,13 +654,19 @@ export default function WaiterOrderScreen({ navigation }) {
       </View>
 
       {/* ============================================================== */}
-      {/* TAB 1: TAKE ORDER VIEW (MATCHING OWNER SCREEN IMAGE 1) */}
+      {/* TAB 1: TAKE ORDER VIEW */}
       {/* ============================================================== */}
       {activeTab === "take_order" ? (
         <View style={{ flex: 1 }}>
-          {/* TOP SEARCH BAR (CLEAN & COMPACT, Matching Image 1) */}
-          <View style={[styles.compactSearchBarSection, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
-            <View style={styles.compactSearchBar}>
+          {/* TOP SEARCH BAR */}
+          <View
+            style={[
+              styles.compactSearchBarSection,
+              isShortLandscape && { paddingVertical: 4 },
+              { backgroundColor: darkMode ? theme.card : "#ffffff" },
+            ]}
+          >
+            <View style={[styles.compactSearchBar, isPosSplit && { maxWidth: 920 }]}>
               <Icon name="magnify" size={18} color="#94a3b8" style={{ marginRight: 6 }} />
               <TextInput
                 placeholder="Search food or menu item..."
@@ -641,7 +683,7 @@ export default function WaiterOrderScreen({ navigation }) {
             </View>
           </View>
 
-          {/* 🍽️ SELECT TABLE (MATCHING IMAGE 1's SERVED TABLES SECTION) */}
+          {/* 🍽️ SELECT TABLE */}
           <View style={[styles.compactServedSection, { backgroundColor: darkMode ? "#0f291e" : "#f0fdf4" }]}>
             <View style={styles.compactServedHeader}>
               <View style={{ flexDirection: "row", alignItems: "center" }}>
@@ -768,23 +810,32 @@ export default function WaiterOrderScreen({ navigation }) {
             )}
           </View>
 
-          {/* MAIN BODY: LEFT CATEGORIES WITH IMAGE + RIGHT FOODS GRID (Matching Image 1) */}
+          {/* MAIN BODY: LEFT CATEGORIES + CENTER FOODS GRID + RIGHT DOCKED KOT PANEL */}
           <View style={styles.mainSplitBody}>
             {/* LEFT COLUMN: CATEGORIES WITH IMAGES */}
-            <View style={[styles.categorySidebar, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
+            <View
+              style={[
+                styles.categorySidebar,
+                { width: sidebarWidth, backgroundColor: darkMode ? theme.card : "#ffffff" },
+              ]}
+            >
               <Text style={[styles.categorySidebarHeader, { color: darkMode ? "#86efac" : "#16a34a" }]}>
                 Categories
               </Text>
 
               <ScrollView
                 showsVerticalScrollIndicator={false}
-                contentContainerStyle={styles.categorySidebarScroll}
+                contentContainerStyle={[
+                  styles.categorySidebarScroll,
+                  { width: sidebarWidth, paddingBottom: isPosSplit ? 24 : 85 },
+                ]}
               >
-                {/* "All" button matching Image 1 "All Foods" */}
+                {/* "All" button */}
                 <TouchableOpacity
                   onPress={() => setSelectedCategory("All")}
                   style={[
                     styles.allCategoryPillBtn,
+                    { width: sidebarItemWidth },
                     selectedCategory === "All"
                       ? styles.allCategoryPillBtnActive
                       : { backgroundColor: darkMode ? "#1e293b" : "#f1f5f9" },
@@ -821,6 +872,7 @@ export default function WaiterOrderScreen({ navigation }) {
                         onPress={() => setSelectedCategory(cat)}
                         style={[
                           styles.categorySidebarItem,
+                          { width: sidebarItemWidth },
                           isSel && styles.categorySidebarItemActive,
                         ]}
                         activeOpacity={0.75}
@@ -828,8 +880,13 @@ export default function WaiterOrderScreen({ navigation }) {
                         <View
                           style={[
                             styles.categoryAvatarCircle,
+                            {
+                              width: avatarSize,
+                              height: avatarSize,
+                              borderRadius: avatarSize / 2,
+                              backgroundColor: meta.bg,
+                            },
                             isSel && styles.categoryAvatarCircleActive,
-                            { backgroundColor: meta.bg },
                           ]}
                         >
                           {catImg ? (
@@ -839,12 +896,13 @@ export default function WaiterOrderScreen({ navigation }) {
                               resizeMode="cover"
                             />
                           ) : (
-                            <Icon name={meta.icon} size={22} color={meta.color} />
+                            <Icon name={meta.icon} size={isPosSplit ? 24 : 20} color={meta.color} />
                           )}
                         </View>
                         <Text
                           style={[
                             styles.categorySidebarItemText,
+                            isPosSplit && { fontSize: 11, lineHeight: 14 },
                             isSel && styles.categorySidebarItemTextActive,
                             { color: isSel ? "#16a34a" : darkMode ? theme.text : "#475569" },
                           ]}
@@ -856,7 +914,7 @@ export default function WaiterOrderScreen({ navigation }) {
                     );
                   })}
 
-                {/* Bottom Diet Quick Switcher (Matching Image 1's bottom circular button) */}
+                {/* Bottom Diet Quick Switcher */}
                 <TouchableOpacity
                   activeOpacity={0.8}
                   onPress={() => {
@@ -892,9 +950,15 @@ export default function WaiterOrderScreen({ navigation }) {
               </ScrollView>
             </View>
 
-            {/* RIGHT COLUMN: FOODS CATALOG GRID */}
-            <View style={[styles.foodsCatalogArea, { backgroundColor: darkMode ? theme.background : "#f8fafc" }]}>
-              {/* Header row above products matching Image 1 */}
+            {/* CENTER COLUMN: FOODS CATALOG GRID */}
+            <View
+              style={[
+                styles.foodsCatalogArea,
+                isCompact && { paddingHorizontal: 5, paddingTop: 6 },
+                { backgroundColor: darkMode ? theme.background : "#f8fafc" },
+              ]}
+            >
+              {/* Header row above products */}
               <View style={styles.catalogHeaderBanner}>
                 <View>
                   <Text style={[styles.catalogCategoryName, { color: darkMode ? theme.text : "#0f172a" }]}>
@@ -928,14 +992,14 @@ export default function WaiterOrderScreen({ navigation }) {
               ) : (
                 <FlatList
                   data={filteredFoods}
-                  key={isLandscape ? "grid-land-3" : "grid-port-2"}
+                  key={`waiter-grid-${posGridColumns}`}
                   keyExtractor={(item) => item.id}
-                  numColumns={isLandscape ? 3 : 2}
+                  numColumns={posGridColumns}
                   showsVerticalScrollIndicator={false}
                   contentContainerStyle={{
                     paddingHorizontal: 4,
                     paddingTop: 4,
-                    paddingBottom: orderItems.length > 0 ? 90 : 24,
+                    paddingBottom: !isPosSplit && orderItems.length > 0 ? 90 : 24,
                   }}
                   renderItem={({ item }) => {
                     const inOrderItems = orderItems.filter((i) => i.foodId === item.id);
@@ -945,19 +1009,20 @@ export default function WaiterOrderScreen({ navigation }) {
                     const isVeg = (item.dietType || "veg").toLowerCase() === "veg";
 
                     return (
-                      <TouchableOpacity
-                        style={[
-                          styles.productCard,
-                          { backgroundColor: darkMode ? theme.card : "#ffffff" },
-                          !isAvail && styles.productCardDisabled,
-                          inOrderQty > 0 && styles.productCardInOrder,
-                        ]}
-                        onPress={() => addToCart(item)}
-                        activeOpacity={0.8}
-                        disabled={!isAvail}
-                      >
-                        {/* Top food image with diet badge */}
-                        <View style={styles.productImgContainer}>
+                      <View style={{ width: `${100 / posGridColumns}%`, padding: isPosSplit ? 5 : 4 }}>
+                        <TouchableOpacity
+                          style={[
+                            styles.productCard,
+                            { margin: 0, width: "100%" },
+                            { backgroundColor: darkMode ? theme.card : "#ffffff" },
+                            !isAvail && styles.productCardDisabled,
+                            inOrderQty > 0 && styles.productCardInOrder,
+                          ]}
+                          onPress={() => addToCart(item)}
+                          activeOpacity={0.8}
+                          disabled={!isAvail}
+                        >
+                        <View style={[styles.productImgContainer, { height: cardImgHeight }]}>
                           {item.imageUrl || item.image ? (
                             <Image
                               source={{ uri: item.imageUrl || item.image }}
@@ -967,7 +1032,7 @@ export default function WaiterOrderScreen({ navigation }) {
                           ) : (
                             <Icon
                               name={item.category === "Beverages" ? "cup-water" : "food-drumstick"}
-                              size={28}
+                              size={isPosSplit ? 34 : 28}
                               color="#6366f1"
                             />
                           )}
@@ -982,10 +1047,13 @@ export default function WaiterOrderScreen({ navigation }) {
                           )}
                         </View>
 
-                        {/* Food Info */}
-                        <View style={styles.productInfo}>
+                        <View style={[styles.productInfo, isPosSplit && { padding: 10 }]}>
                           <Text
-                            style={[styles.productTitle, { color: darkMode ? theme.text : "#0f172a" }]}
+                            style={[
+                              styles.productTitle,
+                              isPosSplit && { fontSize: 13.5 },
+                              { color: darkMode ? theme.text : "#0f172a" },
+                            ]}
                             numberOfLines={1}
                           >
                             {item.name || item.itemName}
@@ -994,9 +1062,15 @@ export default function WaiterOrderScreen({ navigation }) {
                             {item.category || "General"}
                           </Text>
 
-                          {/* Price and Cart Action Row */}
                           <View style={styles.productBottomRow}>
-                            <Text style={[styles.productPrice, { color: darkMode ? theme.text : "#0f172a" }]}>
+                            <Text
+                              style={[
+                                styles.productPrice,
+                                isPosSplit && { fontSize: 14.5 },
+                                { color: darkMode ? theme.text : "#0f172a" },
+                              ]}
+                              numberOfLines={1}
+                            >
                               ₹{price.toFixed(2)}
                             </Text>
 
@@ -1007,22 +1081,118 @@ export default function WaiterOrderScreen({ navigation }) {
                                 <Text style={styles.inOrderQtyText}>{inOrderQty}</Text>
                               </View>
                             ) : (
-                              <View style={styles.addCartBtn}>
+                              <View style={[styles.addCartBtn, isPosSplit && { width: 32, height: 32 }]}>
                                 <Icon name="cart-plus" size={16} color="#ffffff" />
                               </View>
                             )}
                           </View>
                         </View>
-                      </TouchableOpacity>
+                        </TouchableOpacity>
+                      </View>
                     );
                   }}
                 />
               )}
             </View>
+
+            {/* RIGHT DOCKED KOT ORDER PANEL (15" Landscape POS) */}
+            {isPosSplit && (
+              <View
+                style={[
+                  styles.dockedBillPanel,
+                  {
+                    width: billPanelWidth,
+                    backgroundColor: darkMode ? theme.card : "#ffffff",
+                    borderLeftColor: darkMode ? "#334155" : "#e2e8f0",
+                  },
+                ]}
+              >
+                <View style={[styles.drawerHeader, { padding: 14, borderBottomColor: darkMode ? "#334155" : "#e2e8f0" }]}>
+                  <View>
+                    <Text style={[styles.drawerTitle, { color: theme.text }]}>
+                      {isCustomTableMode ? customTable || "Custom Table" : selectedTable}
+                    </Text>
+                    <Text style={{ fontSize: 12, color: "#16a34a", fontWeight: "700" }}>
+                      {cartTotalQty} Dishes • Total: ₹{cartTotalAmount.toFixed(2)}
+                    </Text>
+                  </View>
+                </View>
+
+                <ScrollView style={{ flex: 1, paddingHorizontal: 14 }} showsVerticalScrollIndicator={false}>
+                  {orderItems.length === 0 ? (
+                    <View style={{ alignItems: "center", paddingVertical: 40 }}>
+                      <Icon name="silverware-fork-knife" size={38} color="#cbd5e1" />
+                      <Text style={{ fontSize: 13, fontWeight: "700", color: "#64748b", marginTop: 8 }}>
+                        No dishes added yet
+                      </Text>
+                      <Text style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>
+                        Tap menu items to prepare KOT
+                      </Text>
+                    </View>
+                  ) : (
+                    orderItems.map((item) => (
+                      <View key={item.cartItemId} style={[styles.cartItemRow, { borderBottomColor: darkMode ? "#334155" : "#e2e8f0" }]}>
+                        <View style={{ flex: 1, marginRight: 8 }}>
+                          <Text style={[styles.cartItemName, { color: theme.text }]}>
+                            {item.name} {item.portion && item.portion !== "Standard" ? `[${item.portion}]` : ""}
+                          </Text>
+                          <Text style={{ color: "#16a34a", fontSize: 12, fontWeight: "700" }}>₹{item.price} each</Text>
+                          <TextInput
+                            placeholder="Special note (e.g. less spicy)..."
+                            placeholderTextColor="#94a3b8"
+                            value={item.notes}
+                            onChangeText={(txt) => updateItemNote(item.cartItemId, txt)}
+                            style={[styles.itemNoteInput, { color: theme.text, backgroundColor: darkMode ? "#0f172a" : "#f8fafc" }]}
+                          />
+                        </View>
+
+                        <View style={styles.qtyRow}>
+                          <TouchableOpacity onPress={() => updateItemQty(item.cartItemId, -1)} style={styles.qtyMiniBtn}>
+                            <Text style={styles.qtyMiniBtnText}>-</Text>
+                          </TouchableOpacity>
+                          <Text style={[styles.qtyMiniText, { color: theme.text }]}>{item.qty}</Text>
+                          <TouchableOpacity onPress={() => updateItemQty(item.cartItemId, 1)} style={styles.qtyMiniBtn}>
+                            <Text style={styles.qtyMiniBtnText}>+</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ))
+                  )}
+                </ScrollView>
+
+                <View style={{ padding: 14, borderTopWidth: 1, borderTopColor: darkMode ? "#334155" : "#e2e8f0" }}>
+                  <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b", marginBottom: 4 }}>
+                    Kitchen Instructions (Optional)
+                  </Text>
+                  <TextInput
+                    placeholder="e.g. Serve starters first..."
+                    placeholderTextColor="#94a3b8"
+                    value={orderNotes}
+                    onChangeText={setOrderNotes}
+                    style={[styles.input, { backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, minHeight: 40, marginBottom: 10 }]}
+                  />
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    disabled={isSendingKot || orderItems.length === 0}
+                    onPress={handleSendToKitchen}
+                    style={[styles.sendKotBtn, { width: "100%" }, orderItems.length === 0 && { opacity: 0.45 }]}
+                  >
+                    {isSendingKot ? (
+                      <ActivityIndicator color="#fff" size="small" />
+                    ) : (
+                      <>
+                        <Icon name="pot-steam" size={20} color="#fff" style={{ marginRight: 6 }} />
+                        <Text style={styles.sendKotBtnText}>SEND TO KITCHEN (KOT)</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
           </View>
 
-          {/* 🛒 FLOATING BOTTOM CART BAR (Matching Image 1) */}
-          {orderItems.length > 0 && (
+          {/* 🛒 FLOATING BOTTOM CART BAR (Portrait / Compact Only) */}
+          {!isPosSplit && orderItems.length > 0 && (
             <View style={styles.floatingCartContainer}>
               <TouchableOpacity
                 style={styles.floatingCartBar}
@@ -1085,7 +1255,13 @@ export default function WaiterOrderScreen({ navigation }) {
             </View>
           </View>
 
-          <ScrollView contentContainerStyle={{ padding: 12, paddingBottom: 60 }} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            contentContainerStyle={[
+              { padding: 12, paddingBottom: 60 },
+              contentMaxWidth && { maxWidth: contentMaxWidth, width: "100%", alignSelf: "center" },
+            ]}
+            showsVerticalScrollIndicator={false}
+          >
             {loadingOrders ? (
               <View style={{ padding: 40, alignItems: "center" }}>
                 <ActivityIndicator color="#16a34a" size="small" />
@@ -1102,7 +1278,8 @@ export default function WaiterOrderScreen({ navigation }) {
                 </Text>
               </View>
             ) : (
-              kitchenOrders.map((order) => {
+              <View style={listColumns > 1 ? { flexDirection: "row", flexWrap: "wrap", gap: 12 } : undefined}>
+              {kitchenOrders.map((order) => {
                 const isReady = order.status === "ready";
                 const isPreparing = order.status === "preparing";
                 const isPending = order.status === "pending";
@@ -1138,6 +1315,10 @@ export default function WaiterOrderScreen({ navigation }) {
                     key={order.id}
                     style={[
                       styles.orderCard,
+                      listColumns > 1 && {
+                        width: listColumns === 3 ? "32.2%" : "48.8%",
+                        marginBottom: 0,
+                      },
                       {
                         backgroundColor: theme.card,
                         borderColor: isReady ? "#22c55e" : darkMode ? "#334155" : "#e2e8f0",
@@ -1192,7 +1373,8 @@ export default function WaiterOrderScreen({ navigation }) {
                     )}
                   </View>
                 );
-              })
+              })}
+              </View>
             )}
           </ScrollView>
         </View>
@@ -1201,9 +1383,24 @@ export default function WaiterOrderScreen({ navigation }) {
       {/* ============================================================== */}
       {/* CART DRAWER MODAL */}
       {/* ============================================================== */}
-      <Modal visible={showCartDrawer} transparent animationType="slide" onRequestClose={() => setShowCartDrawer(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.drawerContent, { backgroundColor: theme.card }]}>
+      <Modal visible={showCartDrawer && !isPosSplit} transparent animationType="slide" onRequestClose={() => setShowCartDrawer(false)}>
+        <View
+          style={[
+            styles.modalOverlay,
+            (isTablet || isLandscape) && { justifyContent: "center", alignItems: "center", padding: 20 },
+          ]}
+        >
+          <View
+            style={[
+              styles.drawerContent,
+              (isTablet || isLandscape) && {
+                width: "100%",
+                maxWidth: modalMaxWidth || 520,
+                borderRadius: 20,
+              },
+              { backgroundColor: theme.card },
+            ]}
+          >
             <View style={styles.drawerHeader}>
               <View>
                 <Text style={[styles.drawerTitle, { color: theme.text }]}>
@@ -1286,8 +1483,8 @@ export default function WaiterOrderScreen({ navigation }) {
       {/* VARIANT PICKER MODAL */}
       {/* ============================================================== */}
       <Modal visible={Boolean(variantModalFood)} transparent animationType="fade" onRequestClose={() => setVariantModalFood(null)}>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.variantModalBox, { backgroundColor: theme.card }]}>
+        <View style={[styles.modalOverlay, { justifyContent: "center", alignItems: "center", padding: 20 }]}>
+          <View style={[styles.variantModalBox, { width: "100%", maxWidth: modalMaxWidth || 420, margin: 0, backgroundColor: theme.card }]}>
             <Text style={[styles.variantModalTitle, { color: theme.text }]}>
               {variantModalFood?.itemName || variantModalFood?.name}
             </Text>
@@ -1365,6 +1562,15 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
     position: "relative",
+  },
+  headerIconBtnCompact: {
+    width: 32,
+    height: 32,
+    borderRadius: 9,
+  },
+  dockedBillPanel: {
+    borderLeftWidth: 1,
+    height: "100%",
   },
   badge: {
     position: "absolute",

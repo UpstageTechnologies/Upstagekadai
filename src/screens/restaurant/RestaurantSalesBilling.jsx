@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef, useMemo } from "react";
 import {
   View,
   Text,
@@ -44,6 +44,21 @@ import { useTheme } from "../../theme/ThemeContext";
 import { displayNotification } from "../../utils/notification/notifications";
 import paymentSound from "../../utils/paymentSound";
 import upiAutoDetectService from "../../services/upiAutoDetectService";
+import BillingCustomerBar from "../../components/BillingCustomerBar";
+import {
+  DEFAULT_CRM_CONFIG,
+  buildWhatsAppBillMessage,
+  calculateMaxRedeemable,
+  mergeCrmConfig,
+  openWhatsAppMessage,
+  recordPosSaleCustomerTransaction,
+} from "../../services/customerCrmService";
+import {
+  getActiveTerminalId,
+  recordMobileTerminalSaleTransaction,
+  subscribeTerminals,
+} from "../../utils/terminalMobileService";
+import { useResponsiveLayout } from "../../utils/responsive";
 
 const CATEGORY_CHIPS = [
   "All",
@@ -70,7 +85,18 @@ const CATEGORY_META = {
 
 export default function RestaurantSalesBilling({ navigation, route }) {
   const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const {
+    isLandscape,
+    isCompact,
+    isShortLandscape,
+    isTablet,
+    isPosSplit,
+    isWide15Inch,
+    sidebarWidth,
+    billPanelWidth,
+    posGridColumns,
+    modalMaxWidth,
+  } = useResponsiveLayout();
 
   const themeContext = useTheme() || {};
   const theme = themeContext.theme || {};
@@ -116,6 +142,12 @@ export default function RestaurantSalesBilling({ navigation, route }) {
   const [subtotal, setSubtotal] = useState(0);
   const [taxTotal, setTaxTotal] = useState(0);
 
+  // Customer CRM, Loyalty & Khata States
+  const [crmConfig, setCrmConfig] = useState(DEFAULT_CRM_CONFIG);
+  const [selectedCustomer, setSelectedCustomer] = useState(null);
+  const [redeemPoints, setRedeemPoints] = useState(false);
+  const [receiptCustomerMeta, setReceiptCustomerMeta] = useState(null);
+
   // UI Flow States
   const [showCheckout, setShowCheckout] = useState(false);
   const [showCartModal, setShowCartModal] = useState(false);
@@ -155,6 +187,24 @@ export default function RestaurantSalesBilling({ navigation, route }) {
   const notifiedOrderIdsRef = useRef(new Set());
   const isInitialMountRef = useRef(true);
   const currentUser = auth?.currentUser;
+  const [activeTerminalObj, setActiveTerminalObj] = useState(null);
+
+  useEffect(() => {
+    if (!currentUser?.uid) return undefined;
+    let savedId = null;
+    getActiveTerminalId(currentUser.uid).then((id) => {
+      savedId = id;
+    });
+    return subscribeTerminals(db, currentUser.uid, (list) => {
+      const activeList = list.filter((t) => t.status !== "inactive");
+      const matched =
+        (savedId && activeList.find((t) => t.id === savedId)) ||
+        activeList.find((t) => t.isPrimary) ||
+        activeList[0] ||
+        null;
+      setActiveTerminalObj(matched);
+    });
+  }, [currentUser?.uid]);
 
   // Real-time listener for active Table KOT Orders
   useEffect(() => {
@@ -309,6 +359,9 @@ export default function RestaurantSalesBilling({ navigation, route }) {
         setCashEnabled(data.cashEnabled ?? true);
         setUpiEnabled(data.upiEnabled ?? true);
         setRazorpayEnabled(data.razorpayEnabled ?? true);
+        if (data.crmConfig) {
+          setCrmConfig(mergeCrmConfig(data.crmConfig));
+        }
 
         if (data.receiptConfig) {
           setReceiptStoreLogo(data.receiptConfig.storeLogo ?? false);
@@ -403,6 +456,18 @@ export default function RestaurantSalesBilling({ navigation, route }) {
     setTaxTotal(tax);
     setTotal(Math.round((sub + tax) * 100) / 100);
   }, [orderItems, gstEnabled, gstPercentage]);
+
+  const { maxPoints: redeemablePoints, maxDiscount: maxRedeemDiscount } = useMemo(
+    () =>
+      selectedCustomer
+        ? calculateMaxRedeemable(selectedCustomer.loyaltyPoints || 0, total, crmConfig)
+        : { maxPoints: 0, maxDiscount: 0 },
+    [selectedCustomer, total, crmConfig]
+  );
+
+  const appliedLoyaltyPoints = redeemPoints && selectedCustomer ? redeemablePoints : 0;
+  const appliedLoyaltyDiscount = redeemPoints && selectedCustomer ? maxRedeemDiscount : 0;
+  const payableTotal = Math.max(0, Number((total - appliedLoyaltyDiscount).toFixed(2)));
 
   // Filter Foods by search & category
   const filteredFoods = menuFoods.filter((f) => {
@@ -577,6 +642,11 @@ export default function RestaurantSalesBilling({ navigation, route }) {
       return;
     }
 
+    if (paymentMode === "CREDIT" && !selectedCustomer?.phone) {
+      Alert.alert("Customer Required", "Please attach a customer with mobile number for Khata / Credit billing.");
+      return;
+    }
+
     setIsFinalizing(true);
     try {
       const salesSnap = await getDocs(collection(db, "users", currentUser.uid, "sales"));
@@ -599,27 +669,67 @@ export default function RestaurantSalesBilling({ navigation, route }) {
 
       const activeTableObj = activeTableOrders.find((o) => o.id === selectedTableOrderId);
 
+      let crmResult = null;
+      if (selectedCustomer?.phone) {
+        crmResult = await recordPosSaleCustomerTransaction({
+          shopId: currentUser.uid,
+          customer: selectedCustomer,
+          billNo,
+          grossTotal: total,
+          netPayable: payableTotal,
+          paymentMode,
+          loyaltyRedeemedPoints: appliedLoyaltyPoints,
+          loyaltyDiscountAmount: appliedLoyaltyDiscount,
+          crmConfig,
+          staffName: activeTableObj?.waiterName || "Owner",
+          shopName,
+        });
+      }
+
       const saleRecord = {
         billNo,
         invoiceId: billNo,
         billDate,
         items: orderItems,
-        total,
+        grossTotal: total,
+        total: payableTotal,
         subtotal,
         taxTotal,
-        profit: profitTotal,
+        loyaltyRedeemedPoints: appliedLoyaltyPoints,
+        loyaltyDiscount: appliedLoyaltyDiscount,
+        loyaltyEarnedPoints: crmResult?.earnedPoints || 0,
+        customerPhone: selectedCustomer?.phone || "",
+        customerName: selectedCustomer?.name || "Walk-in Customer",
+        customerId: selectedCustomer?.phone || "",
+        customerUid: selectedCustomer?.customerUid || "",
+        profit: Number((profitTotal - appliedLoyaltyDiscount).toFixed(2)),
         paymentMode,
         paymentId: payId,
+        paymentStatus: paymentMode === "CREDIT" ? "CREDIT_DUE" : "SUCCESS",
         shopType: "restaurant",
         orderType: "dine-in",
         tableNo: activeTableObj?.tableNo || "",
         waiterName: activeTableObj?.waiterName || "",
         waiterId: activeTableObj?.waiterId || "",
         isGlobalMode: false,
+        terminalId: activeTerminalObj?.id || null,
+        terminalName: activeTerminalObj?.name || null,
+        terminalCode: activeTerminalObj?.code || null,
+        floorId: activeTerminalObj?.floorId || null,
+        floorName: activeTerminalObj?.floorName || null,
+        sessionId: activeTerminalObj?.currentSessionId || null,
         createdAt: serverTimestamp(),
       };
 
-      await addDoc(collection(db, "users", currentUser.uid, "sales"), saleRecord);
+      const addedSaleRef = await addDoc(collection(db, "users", currentUser.uid, "sales"), saleRecord);
+      if (activeTerminalObj) {
+        await recordMobileTerminalSaleTransaction(db, {
+          shopId: currentUser.uid,
+          terminal: activeTerminalObj,
+          saleDocId: addedSaleRef.id,
+          saleRecord,
+        });
+      }
 
       // If this bill was loaded from a table KOT, mark it as completed/billed
       if (selectedTableOrderId) {
@@ -651,19 +761,33 @@ export default function RestaurantSalesBilling({ navigation, route }) {
       }
 
       setReceiptBill([...orderItems]);
-      setReceiptTotal(total);
+      setReceiptTotal(payableTotal);
+      setReceiptCustomerMeta(
+        crmResult
+          ? {
+              customer: crmResult,
+              earnedPoints: crmResult.earnedPoints || 0,
+              redeemedPoints: crmResult.redeemedPoints || 0,
+              discountAmount: crmResult.discountAmount || 0,
+              paymentMode,
+              creditBalance: crmResult.creditBalance || 0,
+            }
+          : null
+      );
       setCurrentBillNo(billNo);
       setCurrentBillDate(billDate);
 
-      // Clear current order
+      // Clear current order & customer attachment
       setOrderItems([]);
+      setSelectedCustomer(null);
+      setRedeemPoints(false);
       await syncToCloudCart([]);
 
       setShowCheckout(false);
       setShowReceiptModal(true);
 
       if (printAutomatically && enableReceiptPrinting) {
-        triggerReceiptPrint(billNo, billDate, [...orderItems], total);
+        triggerReceiptPrint(billNo, billDate, [...orderItems], payableTotal);
       }
     } catch (err) {
       console.log("Error saving restaurant sale:", err);
@@ -685,11 +809,14 @@ export default function RestaurantSalesBilling({ navigation, route }) {
     }
 
     const options = {
-      description: `Payment for Restaurant Order Total: ₹${total}`,
+      description: `Payment for Restaurant Order Total: ₹${payableTotal}`,
       currency: "INR",
       key: userRazorpayKeyId,
-      amount: Math.round(total * 100),
+      amount: Math.round(payableTotal * 100),
       name: shopName,
+      prefill: {
+        contact: selectedCustomer?.phone || shopPhone || "",
+      },
       theme: { color: "#16a34a" },
     };
 
@@ -774,7 +901,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
     });
 
     // ⚡ Start Automatic UPI Payment Detection
-    upiAutoDetectService.startListening(total, currentUser.uid, (paymentData) => {
+    upiAutoDetectService.startListening(payableTotal, currentUser.uid, (paymentData) => {
       handleRestaurantUpiAutoSuccess(paymentData);
     });
   };
@@ -921,6 +1048,209 @@ export default function RestaurantSalesBilling({ navigation, route }) {
     }
   };
 
+  const sidebarItemWidth = Math.max(60, sidebarWidth - 14);
+  const avatarSize = isPosSplit ? 52 : isCompact ? 42 : 48;
+  const cardImgHeight = isWide15Inch ? 104 : isPosSplit ? 92 : isShortLandscape ? 72 : isCompact ? 74 : 82;
+
+  const renderOrderItemsContent = (compactRows = false) =>
+    orderItems.length === 0 ? (
+      <View style={[styles.emptyCartBoxModal, compactRows && { paddingVertical: 28 }]}>
+        <Icon name="cart-outline" size={40} color="#94a3b8" />
+        <Text style={styles.emptyCartTitleModal}>Your cart is empty</Text>
+        <Text style={styles.emptyCartSubModal}>Add dishes from the menu to build the bill</Text>
+      </View>
+    ) : (
+      orderItems.map((item) => {
+        const itemPrice = Number(item.salesPrice || item.price || 0);
+        const lineTotal = itemPrice * (item.qty || 1);
+
+        return (
+          <View key={item.id} style={styles.cartProductRow}>
+            {!compactRows && (
+              <View style={[styles.cartItemThumb, isCompact && { width: 38, height: 38 }]}>
+                {item.imageUrl || item.image ? (
+                  <Image
+                    source={{ uri: item.imageUrl || item.image }}
+                    style={styles.cartItemThumbImg}
+                    resizeMode="cover"
+                  />
+                ) : (
+                  <Icon
+                    name={item.category === "Beverages" ? "coffee" : "food-drumstick"}
+                    size={isCompact ? 18 : 22}
+                    color="#6366f1"
+                  />
+                )}
+              </View>
+            )}
+
+            <View style={{ flex: 1, minWidth: 0, marginHorizontal: compactRows ? 6 : isCompact ? 7 : 10 }}>
+              <Text
+                style={[styles.cartProductName, { color: darkMode ? theme.text : "#0f172a" }]}
+                numberOfLines={1}
+              >
+                {item.name || item.itemName}
+              </Text>
+              <Text style={styles.cartProductPrice}>₹{itemPrice.toFixed(2)}</Text>
+            </View>
+
+            <View style={styles.cartStepperBox}>
+              <TouchableOpacity
+                style={styles.cartStepperBtn}
+                onPress={() => decreaseQuantity(item)}
+                activeOpacity={0.7}
+              >
+                <Icon name="minus" size={14} color="#475569" />
+              </TouchableOpacity>
+
+              <Text style={[styles.cartStepperText, { color: darkMode ? theme.text : "#0f172a" }]}>
+                {item.qty}
+              </Text>
+
+              <TouchableOpacity
+                style={styles.cartStepperBtn}
+                onPress={() => addFoodToOrder(item)}
+                activeOpacity={0.7}
+              >
+                <Icon name="plus" size={14} color="#475569" />
+              </TouchableOpacity>
+            </View>
+
+            <Text
+              style={[
+                styles.cartLineTotal,
+                isCompact && { minWidth: 50, marginLeft: 5 },
+                { color: darkMode ? theme.text : "#0f172a" },
+              ]}
+            >
+              ₹{lineTotal.toFixed(2)}
+            </Text>
+
+            <TouchableOpacity
+              onPress={() => removeItem(item)}
+              style={styles.cartTrashBtn}
+              activeOpacity={0.7}
+            >
+              <Icon name="trash-can-outline" size={18} color="#ef4444" />
+            </TouchableOpacity>
+          </View>
+        );
+      })
+    );
+
+  const renderOrderSummaryBlock = (isDocked = false) => (
+    <View
+      style={[
+        styles.orderSummaryCard,
+        isDocked && { borderRadius: 0, borderWidth: 0, borderTopWidth: 1, elevation: 0, padding: 14 },
+        { backgroundColor: darkMode ? theme.card : "#ffffff" },
+      ]}
+    >
+      <Text style={[styles.orderSummaryTitle, isDocked && { fontSize: 14, marginBottom: 8 }, { color: darkMode ? theme.text : "#0f172a" }]}>
+        Order Summary
+      </Text>
+
+      <View style={styles.summaryLineRow}>
+        <Text style={styles.summaryLineLabel}>Subtotal</Text>
+        <Text style={[styles.summaryLineVal, { color: darkMode ? theme.text : "#0f172a" }]}>
+          ₹{subtotal.toFixed(2)}
+        </Text>
+      </View>
+
+      {gstEnabled && (
+        <View style={styles.summaryLineRow}>
+          <Text style={styles.summaryLineLabel}>GST ({gstPercentage}%)</Text>
+          <Text style={[styles.summaryLineVal, { color: darkMode ? theme.text : "#0f172a" }]}>
+            ₹{taxTotal.toFixed(2)}
+          </Text>
+        </View>
+      )}
+
+      {appliedLoyaltyDiscount > 0 && (
+        <View style={styles.summaryLineRow}>
+          <Text style={[styles.summaryLineLabel, { color: "#16a34a" }]}>
+            Loyalty Discount ({appliedLoyaltyPoints} pts)
+          </Text>
+          <Text style={[styles.summaryLineVal, { color: "#16a34a" }]}>
+            -₹{appliedLoyaltyDiscount.toFixed(2)}
+          </Text>
+        </View>
+      )}
+
+      <View style={styles.summaryDivider} />
+
+      <View style={{ marginTop: 4 }}>
+        <BillingCustomerBar
+          shopId={currentUser?.uid}
+          selectedCustomer={selectedCustomer}
+          onSelectCustomer={setSelectedCustomer}
+          billTotal={total}
+          crmConfig={crmConfig}
+          redeemPoints={redeemPoints}
+          onToggleRedeemPoints={setRedeemPoints}
+          darkMode={darkMode}
+          theme={theme}
+        />
+      </View>
+
+      <View style={[styles.summaryTotalRow, isDocked && { marginBottom: 12 }]}>
+        <Text style={[styles.summaryTotalLabel, { color: darkMode ? theme.text : "#0f172a" }]}>
+          Total
+        </Text>
+        <Text style={[styles.summaryTotalAmount, isDocked && { fontSize: 20 }]}>₹{payableTotal.toFixed(2)}</Text>
+      </View>
+
+      <TouchableOpacity
+        style={[styles.checkoutProceedBtn, orderItems.length === 0 && { opacity: 0.45 }]}
+        onPress={() => {
+          setShowCartModal(false);
+          setShowCheckout(true);
+        }}
+        disabled={orderItems.length === 0}
+        activeOpacity={0.85}
+      >
+        <Text style={styles.checkoutProceedBtnText}>
+          {isDocked ? `Pay & Checkout (₹${payableTotal.toFixed(2)})` : "Proceed to Checkout"}
+        </Text>
+      </TouchableOpacity>
+
+      {!isDocked && (
+        <TouchableOpacity
+          style={styles.continueShoppingOutlineBtn}
+          onPress={() => setShowCartModal(false)}
+          activeOpacity={0.8}
+        >
+          <Text style={styles.continueShoppingOutlineBtnText}>Continue Shopping</Text>
+        </TouchableOpacity>
+      )}
+
+      {!isDocked && (
+        <View style={styles.cartUtilityRow}>
+          <TouchableOpacity
+            style={styles.cartHoldBtn}
+            onPress={() => {
+              setShowCartModal(false);
+              setShowHoldModal(true);
+            }}
+            activeOpacity={0.8}
+          >
+            <Icon name="pause" size={16} color="#d97706" style={{ marginRight: 4 }} />
+            <Text style={styles.cartHoldBtnText}>Hold Order</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.cartClearBtn}
+            onPress={handleClearOrder}
+            activeOpacity={0.8}
+          >
+            <Icon name="trash-can-outline" size={16} color="#ef4444" style={{ marginRight: 4 }} />
+            <Text style={styles.cartClearBtnText}>Clear Cart</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+    </View>
+  );
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: darkMode ? theme.background : "#f8fafc" }]}>
       <StatusBar
@@ -929,39 +1259,52 @@ export default function RestaurantSalesBilling({ navigation, route }) {
       />
 
       {/* TOP HEADER */}
-      <View style={[styles.header, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
-        <View style={styles.headerLeft}>
+      <View
+        style={[
+          styles.header,
+          isShortLandscape && { paddingTop: 6, paddingBottom: 6 },
+          isCompact && { paddingHorizontal: 10 },
+          { backgroundColor: darkMode ? theme.card : "#ffffff" },
+        ]}
+      >
+        <View style={[styles.headerLeft, { minWidth: 0, marginRight: 8 }]}>
           <TouchableOpacity
             onPress={() => {
               if (navigation.canGoBack()) navigation.goBack();
               else navigation.navigate("Dashboard");
             }}
-            style={styles.backBtn}
+            style={[styles.backBtn, isCompact && { padding: 4, marginRight: 4 }]}
           >
-            <Icon name="arrow-left" size={24} color={darkMode ? theme.text : "#1e293b"} />
+            <Icon name="arrow-left" size={isCompact ? 21 : 24} color={darkMode ? theme.text : "#1e293b"} />
           </TouchableOpacity>
-          <View>
+          <View style={{ flex: 1, minWidth: 0 }}>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Icon name="silverware-fork-knife" size={18} color="#16a34a" style={{ marginRight: 6 }} />
+              <Icon name="silverware-fork-knife" size={isCompact ? 15 : 18} color="#16a34a" style={{ marginRight: 5 }} />
               <Text
-                style={[styles.headerShopName, { color: darkMode ? theme.text : "#1e293b" }]}
+                style={[
+                  styles.headerShopName,
+                  isCompact && { fontSize: 15 },
+                  { color: darkMode ? theme.text : "#1e293b", flexShrink: 1 },
+                ]}
                 numberOfLines={1}
               >
                 {shopName}
               </Text>
             </View>
-            <Text style={styles.headerSub}>Restaurant POS • Sales Billing</Text>
+            <Text style={[styles.headerSub, isCompact && { fontSize: 10 }]} numberOfLines={1}>
+              Restaurant POS • Sales Billing
+            </Text>
           </View>
         </View>
 
-        <View style={styles.headerRight}>
+        <View style={[styles.headerRight, isCompact && { gap: 5 }]}>
           {/* Table Orders (KOT) Shortcut */}
           <TouchableOpacity
-            style={[styles.headerIconBtn, { backgroundColor: "#dbeafe" }]}
+            style={[styles.headerIconBtn, isCompact && styles.headerIconBtnCompact, { backgroundColor: "#dbeafe" }]}
             onPress={() => setShowTableOrdersModal(true)}
             activeOpacity={0.7}
           >
-            <Icon name="silverware-fork-knife" size={20} color="#1d4ed8" />
+            <Icon name="silverware-fork-knife" size={isCompact ? 17 : 20} color="#1d4ed8" />
             {activeTableOrders.length > 0 && (
               <View style={[styles.badge, { backgroundColor: "#1d4ed8" }]}>
                 <Text style={styles.badgeText}>{activeTableOrders.length}</Text>
@@ -971,20 +1314,20 @@ export default function RestaurantSalesBilling({ navigation, route }) {
 
           {/* Kitchen Display KDS Shortcut */}
           <TouchableOpacity
-            style={[styles.headerIconBtn, { backgroundColor: "#ffedd5" }]}
+            style={[styles.headerIconBtn, isCompact && styles.headerIconBtnCompact, { backgroundColor: "#ffedd5" }]}
             onPress={() => navigation.navigate("KitchenDisplay")}
             activeOpacity={0.7}
           >
-            <Icon name="chef-hat" size={20} color="#ea580c" />
+            <Icon name="chef-hat" size={isCompact ? 17 : 20} color="#ea580c" />
           </TouchableOpacity>
 
           {/* Held Orders Shortcut */}
           <TouchableOpacity
-            style={styles.headerIconBtn}
+            style={[styles.headerIconBtn, isCompact && styles.headerIconBtnCompact]}
             onPress={() => setShowResumeModal(true)}
             activeOpacity={0.7}
           >
-            <Icon name="pause-circle-outline" size={22} color="#d97706" />
+            <Icon name="pause-circle-outline" size={isCompact ? 19 : 22} color="#d97706" />
             {heldOrders.length > 0 && (
               <View style={styles.badge}>
                 <Text style={styles.badgeText}>{heldOrders.length}</Text>
@@ -994,18 +1337,24 @@ export default function RestaurantSalesBilling({ navigation, route }) {
 
           {/* Sales History Shortcut */}
           <TouchableOpacity
-            style={styles.headerIconBtn}
+            style={[styles.headerIconBtn, isCompact && styles.headerIconBtnCompact]}
             onPress={() => navigation.navigate("SalesHistory")}
             activeOpacity={0.7}
           >
-            <Icon name="history" size={22} color="#6366f1" />
+            <Icon name="history" size={isCompact ? 19 : 22} color="#6366f1" />
           </TouchableOpacity>
         </View>
       </View>
 
       {/* TOP SEARCH BAR (CLEAN & COMPACT) */}
-      <View style={[styles.compactSearchBarSection, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
-        <View style={styles.compactSearchBar}>
+      <View
+        style={[
+          styles.compactSearchBarSection,
+          isShortLandscape && { paddingVertical: 4 },
+          { backgroundColor: darkMode ? theme.card : "#ffffff" },
+        ]}
+      >
+        <View style={[styles.compactSearchBar, isPosSplit && { maxWidth: 920 }]}>
           <Icon name="magnify" size={18} color="#94a3b8" style={{ marginRight: 6 }} />
           <TextInput
             placeholder="Search food or menu item..."
@@ -1123,23 +1472,32 @@ export default function RestaurantSalesBilling({ navigation, route }) {
         </View>
       )}
 
-      {/* MAIN BODY: LEFT CATEGORIES WITH IMAGE + RIGHT FOODS GRID */}
+      {/* MAIN BODY: LEFT CATEGORIES + CENTER FOODS GRID + RIGHT DOCKED BILL (15" Landscape) */}
       <View style={styles.mainSplitBody}>
         {/* LEFT COLUMN: CATEGORIES WITH IMAGES */}
-        <View style={[styles.categorySidebar, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
+        <View
+          style={[
+            styles.categorySidebar,
+            { width: sidebarWidth, backgroundColor: darkMode ? theme.card : "#ffffff" },
+          ]}
+        >
           <Text style={[styles.categorySidebarHeader, { color: darkMode ? "#86efac" : "#16a34a" }]}>
             Categories
           </Text>
 
           <ScrollView
             showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.categorySidebarScroll}
+            contentContainerStyle={[
+              styles.categorySidebarScroll,
+              { width: sidebarWidth, paddingBottom: isPosSplit ? 24 : 70 },
+            ]}
           >
             {/* "All" button matching Image 2 "All Stores" */}
             <TouchableOpacity
               onPress={() => setSelectedCategory("All")}
               style={[
                 styles.allCategoryPillBtn,
+                { width: sidebarItemWidth },
                 selectedCategory === "All"
                   ? styles.allCategoryPillBtnActive
                   : { backgroundColor: darkMode ? "#1e293b" : "#f1f5f9" },
@@ -1176,6 +1534,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                     onPress={() => setSelectedCategory(cat)}
                     style={[
                       styles.categorySidebarItem,
+                      { width: sidebarItemWidth },
                       isSel && styles.categorySidebarItemActive,
                     ]}
                     activeOpacity={0.75}
@@ -1183,8 +1542,13 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                     <View
                       style={[
                         styles.categoryAvatarCircle,
+                        {
+                          width: avatarSize,
+                          height: avatarSize,
+                          borderRadius: avatarSize / 2,
+                          backgroundColor: meta.bg,
+                        },
                         isSel && styles.categoryAvatarCircleActive,
-                        { backgroundColor: meta.bg },
                       ]}
                     >
                       {catImg ? (
@@ -1194,12 +1558,13 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                           resizeMode="cover"
                         />
                       ) : (
-                        <Icon name={meta.icon} size={22} color={meta.color} />
+                        <Icon name={meta.icon} size={isPosSplit ? 24 : 20} color={meta.color} />
                       )}
                     </View>
                     <Text
                       style={[
                         styles.categorySidebarItemText,
+                        isPosSplit && { fontSize: 11, lineHeight: 14 },
                         isSel && styles.categorySidebarItemTextActive,
                         { color: isSel ? "#16a34a" : darkMode ? theme.text : "#475569" },
                       ]}
@@ -1213,9 +1578,15 @@ export default function RestaurantSalesBilling({ navigation, route }) {
           </ScrollView>
         </View>
 
-        {/* RIGHT COLUMN: FOODS CATALOG GRID */}
-        <View style={[styles.foodsCatalogArea, { backgroundColor: darkMode ? theme.background : "#f8fafc" }]}>
-          {/* Header row above products matching Image 2 */}
+        {/* CENTER COLUMN: FOODS CATALOG GRID */}
+        <View
+          style={[
+            styles.foodsCatalogArea,
+            isCompact && { paddingHorizontal: 5, paddingTop: 6 },
+            { backgroundColor: darkMode ? theme.background : "#f8fafc" },
+          ]}
+        >
+          {/* Header row above products */}
           <View style={styles.catalogHeaderBanner}>
             <View>
               <Text style={[styles.catalogCategoryName, { color: darkMode ? theme.text : "#0f172a" }]}>
@@ -1257,14 +1628,14 @@ export default function RestaurantSalesBilling({ navigation, route }) {
           ) : (
             <FlatList
               data={filteredFoods}
-              key={isLandscape ? "grid-land-3" : "grid-port-2"}
+              key={`rest-grid-${posGridColumns}`}
               keyExtractor={(item) => item.id}
-              numColumns={isLandscape ? 3 : 2}
+              numColumns={posGridColumns}
               showsVerticalScrollIndicator={false}
               contentContainerStyle={{
                 paddingHorizontal: 4,
                 paddingTop: 4,
-                paddingBottom: orderItems.length > 0 ? 88 : 24,
+                paddingBottom: !isPosSplit && orderItems.length > 0 ? 88 : 24,
               }}
               renderItem={({ item }) => {
                 const inOrder = orderItems.find((i) => i.id === item.id);
@@ -1272,19 +1643,21 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                 const price = Number(item.price || item.salesPrice || 0);
 
                 return (
-                  <TouchableOpacity
-                    style={[
-                      styles.productCard,
-                      { backgroundColor: darkMode ? theme.card : "#ffffff" },
-                      !isAvail && styles.productCardDisabled,
-                      inOrder && styles.productCardInOrder,
-                    ]}
-                    onPress={() => addFoodToOrder(item)}
-                    activeOpacity={0.8}
-                    disabled={!isAvail}
-                  >
+                  <View style={{ width: `${100 / posGridColumns}%`, padding: isPosSplit ? 5 : 4 }}>
+                    <TouchableOpacity
+                      style={[
+                        styles.productCard,
+                        { margin: 0, width: "100%" },
+                        { backgroundColor: darkMode ? theme.card : "#ffffff" },
+                        !isAvail && styles.productCardDisabled,
+                        inOrder && styles.productCardInOrder,
+                      ]}
+                      onPress={() => addFoodToOrder(item)}
+                      activeOpacity={0.8}
+                      disabled={!isAvail}
+                    >
                     {/* Top food image with diet badge */}
-                    <View style={styles.productImgContainer}>
+                    <View style={[styles.productImgContainer, { height: cardImgHeight }]}>
                       {item.imageUrl || item.image ? (
                         <Image
                           source={{ uri: item.imageUrl || item.image }}
@@ -1294,7 +1667,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                       ) : (
                         <Icon
                           name={item.category === "Beverages" ? "coffee" : "food-drumstick"}
-                          size={28}
+                          size={isPosSplit ? 34 : 28}
                           color="#6366f1"
                         />
                       )}
@@ -1311,9 +1684,13 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                     </View>
 
                     {/* Food Info */}
-                    <View style={styles.productInfo}>
+                    <View style={[styles.productInfo, isPosSplit && { padding: 10 }]}>
                       <Text
-                        style={[styles.productTitle, { color: darkMode ? theme.text : "#0f172a" }]}
+                        style={[
+                          styles.productTitle,
+                          isPosSplit && { fontSize: 13.5 },
+                          { color: darkMode ? theme.text : "#0f172a" },
+                        ]}
                         numberOfLines={1}
                       >
                         {item.name || item.itemName}
@@ -1324,7 +1701,14 @@ export default function RestaurantSalesBilling({ navigation, route }) {
 
                       {/* Price and Cart Action Row */}
                       <View style={styles.productBottomRow}>
-                        <Text style={[styles.productPrice, { color: darkMode ? theme.text : "#0f172a" }]}>
+                        <Text
+                          style={[
+                            styles.productPrice,
+                            isPosSplit && { fontSize: 14.5 },
+                            { color: darkMode ? theme.text : "#0f172a" },
+                          ]}
+                          numberOfLines={1}
+                        >
                           ₹{price.toFixed(2)}
                         </Text>
 
@@ -1335,22 +1719,94 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                             <Text style={styles.inOrderQtyText}>{inOrder.qty}</Text>
                           </View>
                         ) : (
-                          <View style={styles.addCartBtn}>
+                          <View style={[styles.addCartBtn, isPosSplit && { width: 32, height: 32 }]}>
                             <Icon name="cart-plus" size={16} color="#ffffff" />
                           </View>
                         )}
                       </View>
                     </View>
-                  </TouchableOpacity>
+                    </TouchableOpacity>
+                  </View>
                 );
               }}
             />
           )}
         </View>
+
+        {/* RIGHT DOCKED BILL PANEL (15" Touch POS & Large Landscape Terminals) */}
+        {isPosSplit && (
+          <View
+            style={[
+              styles.dockedBillPanel,
+              {
+                width: billPanelWidth,
+                backgroundColor: darkMode ? theme.card : "#ffffff",
+                borderLeftColor: darkMode ? "#334155" : "#e2e8f0",
+              },
+            ]}
+          >
+            <View style={[styles.dockedBillHeader, { borderBottomColor: darkMode ? "#334155" : "#e2e8f0" }]}>
+              <View>
+                <Text style={[styles.dockedBillTitle, { color: darkMode ? theme.text : "#0f172a" }]}>
+                  Current Order
+                </Text>
+                <Text style={styles.cartItemsCountBadge}>
+                  {orderItems.reduce((acc, i) => acc + (i.qty || 1), 0)} items
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <TouchableOpacity
+                  onPress={() => setShowHoldModal(true)}
+                  style={styles.cartActionOutlineBtn}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="pause" size={14} color="#d97706" style={{ marginRight: 3 }} />
+                  <Text style={[styles.cartActionOutlineText, { color: "#d97706" }]}>Hold</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={handleClearOrder}
+                  style={[styles.cartActionOutlineBtn, { borderColor: "#ef4444" }]}
+                  activeOpacity={0.8}
+                >
+                  <Icon name="trash-can-outline" size={14} color="#ef4444" style={{ marginRight: 3 }} />
+                  <Text style={[styles.cartActionOutlineText, { color: "#ef4444" }]}>Clear</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            {selectedTableOrderId && (
+              <View style={[styles.cartTableInfoBanner, { marginHorizontal: 12, marginTop: 10, marginBottom: 4 }]}>
+                <View style={{ flexDirection: "row", alignItems: "center", flex: 1 }}>
+                  <Icon name="table-chair" size={16} color="#1d4ed8" style={{ marginRight: 6 }} />
+                  <Text style={styles.cartTableInfoTitle} numberOfLines={1}>
+                    {activeTableOrders.find((o) => o.id === selectedTableOrderId)?.tableNo || "Table Order"}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => setSelectedTableOrderId(null)}
+                  style={styles.cartTableClearBtn}
+                >
+                  <Text style={styles.cartTableClearText}>Detach</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 6 }}
+              showsVerticalScrollIndicator={false}
+            >
+              {renderOrderItemsContent(true)}
+            </ScrollView>
+
+            {renderOrderSummaryBlock(true)}
+          </View>
+        )}
       </View>
 
-      {/* 🛒 FLOATING BOTTOM CART BAR (MATCHING IMAGE 2 & 3) */}
-      {orderItems.length > 0 && (
+      {/* 🛒 FLOATING BOTTOM CART BAR (Portrait & Compact Mobile Only) */}
+      {!isPosSplit && orderItems.length > 0 && (
         <View style={styles.floatingCartContainer}>
           <TouchableOpacity
             style={styles.floatingCartBar}
@@ -1377,8 +1833,8 @@ export default function RestaurantSalesBilling({ navigation, route }) {
         </View>
       )}
 
-      {/* 🛍️ SHOPPING CART / BILLING MODAL (MATCHING IMAGE 4) */}
-      <Modal visible={showCartModal} animationType="slide">
+      {/* 🛍️ SHOPPING CART / BILLING MODAL (Portrait / Mobile) */}
+      <Modal visible={showCartModal && !isPosSplit} animationType="slide">
         <SafeAreaView style={[styles.cartModalSafeArea, { backgroundColor: darkMode ? theme.background : "#f8fafc" }]}>
           {/* Header */}
           <View style={[styles.cartModalTopBar, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
@@ -1392,7 +1848,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
             </TouchableOpacity>
 
             <View style={{ marginTop: 8 }}>
-              <Text style={[styles.shoppingCartTitle, { color: darkMode ? theme.text : "#0f172a" }]}>
+              <Text style={[styles.shoppingCartTitle, isCompact && { fontSize: 19 }, { color: darkMode ? theme.text : "#0f172a" }]}>
                 Shopping Cart
               </Text>
               <Text style={styles.shoppingCartSub}>
@@ -1408,12 +1864,12 @@ export default function RestaurantSalesBilling({ navigation, route }) {
             {/* Table Loaded Banner (if any) */}
             {selectedTableOrderId && (
               <View style={styles.cartTableInfoBanner}>
-                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flexDirection: "row", alignItems: "center", flex: 1 }}>
                   <Icon name="table-chair" size={18} color="#1d4ed8" style={{ marginRight: 6 }} />
                   <Text style={styles.cartTableInfoTitle}>
                     {activeTableOrders.find((o) => o.id === selectedTableOrderId)?.tableNo || "Table Order"}
                   </Text>
-                  <Text style={styles.cartTableInfoWaiter}>
+                  <Text style={styles.cartTableInfoWaiter} numberOfLines={1}>
                     • Server: {activeTableOrders.find((o) => o.id === selectedTableOrderId)?.waiterName || "Staff"}
                   </Text>
                 </View>
@@ -1439,177 +1895,36 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                 </Text>
               </View>
 
-              {orderItems.length === 0 ? (
-                <View style={styles.emptyCartBoxModal}>
-                  <Icon name="cart-outline" size={44} color="#94a3b8" />
-                  <Text style={styles.emptyCartTitleModal}>Your cart is empty</Text>
-                  <Text style={styles.emptyCartSubModal}>Add dishes from the menu to build the bill</Text>
-                </View>
-              ) : (
-                orderItems.map((item) => {
-                  const itemPrice = Number(item.salesPrice || item.price || 0);
-                  const lineTotal = itemPrice * (item.qty || 1);
-
-                  return (
-                    <View key={item.id} style={styles.cartProductRow}>
-                      {/* Image Thumbnail */}
-                      <View style={styles.cartItemThumb}>
-                        {item.imageUrl || item.image ? (
-                          <Image
-                            source={{ uri: item.imageUrl || item.image }}
-                            style={styles.cartItemThumbImg}
-                            resizeMode="cover"
-                          />
-                        ) : (
-                          <Icon
-                            name={item.category === "Beverages" ? "coffee" : "food-drumstick"}
-                            size={22}
-                            color="#6366f1"
-                          />
-                        )}
-                      </View>
-
-                      {/* Name & Unit Price */}
-                      <View style={{ flex: 1, marginHorizontal: 10 }}>
-                        <Text
-                          style={[styles.cartProductName, { color: darkMode ? theme.text : "#0f172a" }]}
-                          numberOfLines={1}
-                        >
-                          {item.name || item.itemName}
-                        </Text>
-                        <Text style={styles.cartProductPrice}>
-                          ₹{itemPrice.toFixed(2)}
-                        </Text>
-                      </View>
-
-                      {/* Stepper [- qty +] */}
-                      <View style={styles.cartStepperBox}>
-                        <TouchableOpacity
-                          style={styles.cartStepperBtn}
-                          onPress={() => decreaseQuantity(item)}
-                          activeOpacity={0.7}
-                        >
-                          <Icon name="minus" size={14} color="#475569" />
-                        </TouchableOpacity>
-
-                        <Text style={[styles.cartStepperText, { color: darkMode ? theme.text : "#0f172a" }]}>
-                          {item.qty}
-                        </Text>
-
-                        <TouchableOpacity
-                          style={styles.cartStepperBtn}
-                          onPress={() => addFoodToOrder(item)}
-                          activeOpacity={0.7}
-                        >
-                          <Icon name="plus" size={14} color="#475569" />
-                        </TouchableOpacity>
-                      </View>
-
-                      {/* Line Total */}
-                      <Text style={[styles.cartLineTotal, { color: darkMode ? theme.text : "#0f172a" }]}>
-                        ₹{lineTotal.toFixed(2)}
-                      </Text>
-
-                      {/* Delete Icon */}
-                      <TouchableOpacity
-                        onPress={() => removeItem(item)}
-                        style={styles.cartTrashBtn}
-                        activeOpacity={0.7}
-                      >
-                        <Icon name="trash-can-outline" size={18} color="#ef4444" />
-                      </TouchableOpacity>
-                    </View>
-                  );
-                })
-              )}
+              {renderOrderItemsContent(false)}
             </View>
 
             {/* ORDER SUMMARY CARD */}
-            {orderItems.length > 0 && (
-              <View style={[styles.orderSummaryCard, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
-                <Text style={[styles.orderSummaryTitle, { color: darkMode ? theme.text : "#0f172a" }]}>
-                  Order Summary
-                </Text>
-
-                <View style={styles.summaryLineRow}>
-                  <Text style={styles.summaryLineLabel}>Subtotal</Text>
-                  <Text style={[styles.summaryLineVal, { color: darkMode ? theme.text : "#0f172a" }]}>
-                    ₹{subtotal.toFixed(2)}
-                  </Text>
-                </View>
-
-                {gstEnabled && (
-                  <View style={styles.summaryLineRow}>
-                    <Text style={styles.summaryLineLabel}>GST ({gstPercentage}%)</Text>
-                    <Text style={[styles.summaryLineVal, { color: darkMode ? theme.text : "#0f172a" }]}>
-                      ₹{taxTotal.toFixed(2)}
-                    </Text>
-                  </View>
-                )}
-
-                <View style={styles.summaryDivider} />
-
-                <View style={styles.summaryTotalRow}>
-                  <Text style={[styles.summaryTotalLabel, { color: darkMode ? theme.text : "#0f172a" }]}>
-                    Total
-                  </Text>
-                  <Text style={styles.summaryTotalAmount}>₹{total.toFixed(2)}</Text>
-                </View>
-
-                {/* Primary Proceed to Checkout Button */}
-                <TouchableOpacity
-                  style={styles.checkoutProceedBtn}
-                  onPress={() => {
-                    setShowCartModal(false);
-                    setShowCheckout(true);
-                  }}
-                  activeOpacity={0.85}
-                >
-                  <Text style={styles.checkoutProceedBtnText}>Proceed to Checkout</Text>
-                </TouchableOpacity>
-
-                {/* Secondary Continue Shopping Button */}
-                <TouchableOpacity
-                  style={styles.continueShoppingOutlineBtn}
-                  onPress={() => setShowCartModal(false)}
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.continueShoppingOutlineBtnText}>Continue Shopping</Text>
-                </TouchableOpacity>
-
-                {/* Utility Actions (Hold / Clear) */}
-                <View style={styles.cartUtilityRow}>
-                  <TouchableOpacity
-                    style={styles.cartHoldBtn}
-                    onPress={() => {
-                      setShowCartModal(false);
-                      setShowHoldModal(true);
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Icon name="pause" size={16} color="#d97706" style={{ marginRight: 4 }} />
-                    <Text style={styles.cartHoldBtnText}>Hold Order</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={styles.cartClearBtn}
-                    onPress={handleClearOrder}
-                    activeOpacity={0.8}
-                  >
-                    <Icon name="trash-can-outline" size={16} color="#ef4444" style={{ marginRight: 4 }} />
-                    <Text style={styles.cartClearBtnText}>Clear Cart</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            )}
+            {orderItems.length > 0 && renderOrderSummaryBlock(false)}
           </ScrollView>
         </SafeAreaView>
       </Modal>
 
       {/* CHECKOUT / PAYMENT MODAL */}
       <Modal visible={showCheckout} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.checkoutSheet, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
+        <View
+          style={[
+            styles.modalBackdrop,
+            (isTablet || isLandscape) && { justifyContent: "center", alignItems: "center", padding: 20 },
+          ]}
+        >
+          <View
+            style={[
+              styles.checkoutSheet,
+              (isTablet || isLandscape) && {
+                width: "100%",
+                maxWidth: modalMaxWidth || 540,
+                borderRadius: 24,
+                maxHeight: "90%",
+              },
+              { backgroundColor: darkMode ? theme.card : "#ffffff" },
+            ]}
+          >
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
             <View style={styles.sheetHeader}>
               <Text style={[styles.sheetTitle, { color: darkMode ? theme.text : "#1e293b" }]}>
                 Order Checkout
@@ -1633,9 +1948,23 @@ export default function RestaurantSalesBilling({ navigation, route }) {
               ))}
             </ScrollView>
 
+            <BillingCustomerBar
+              shopId={currentUser?.uid}
+              selectedCustomer={selectedCustomer}
+              onSelectCustomer={setSelectedCustomer}
+              billTotal={total}
+              crmConfig={crmConfig}
+              redeemPoints={redeemPoints}
+              onToggleRedeemPoints={setRedeemPoints}
+              darkMode={darkMode}
+              theme={theme}
+            />
+
             <View style={styles.checkoutTotalBanner}>
-              <Text style={{ color: "#16a34a", fontSize: 13, fontWeight: "700" }}>GRAND TOTAL</Text>
-              <Text style={{ color: "#16a34a", fontSize: 28, fontWeight: "900" }}>₹{total.toFixed(2)}</Text>
+              <Text style={{ color: "#16a34a", fontSize: 13, fontWeight: "700" }}>
+                GRAND TOTAL{appliedLoyaltyDiscount > 0 ? ` (-₹${appliedLoyaltyDiscount.toFixed(0)} pts)` : ""}
+              </Text>
+              <Text style={{ color: "#16a34a", fontSize: 28, fontWeight: "900" }}>₹{payableTotal.toFixed(2)}</Text>
             </View>
 
             {/* PAYMENT METHOD SELECTOR */}
@@ -1720,6 +2049,28 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                   CARD/ONLINE
                 </Text>
               </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setPaymentMode("CREDIT")}
+                style={[
+                  styles.payOptionBtn,
+                  paymentMode === "CREDIT" && { backgroundColor: "#dc2626", borderColor: "#dc2626" },
+                ]}
+              >
+                <Icon
+                  name="book-account-outline"
+                  size={24}
+                  color={paymentMode === "CREDIT" ? "#fff" : "#dc2626"}
+                />
+                <Text
+                  style={[
+                    styles.payOptionText,
+                    paymentMode === "CREDIT" && { color: "#fff" },
+                  ]}
+                >
+                  KHATA
+                </Text>
+              </TouchableOpacity>
             </View>
 
             {/* COMPLETE SALE BUTTON */}
@@ -1740,6 +2091,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                 </Text>
               )}
             </TouchableOpacity>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -1775,7 +2127,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
             {upiStatus !== "SUCCESS" && (
               <View style={styles.upiBodyContainer}>
                 <Text style={[styles.upiAmountLabel, { color: darkMode ? theme.text : "#0f172a" }]}>Total Payable Amount</Text>
-                <Text style={styles.upiAmountValue}>₹ {total.toFixed(2)}</Text>
+                <Text style={styles.upiAmountValue}>₹ {payableTotal.toFixed(2)}</Text>
 
                 {/* QR Code Container with long-press test simulation */}
                 <View style={[styles.upiQrBox, { backgroundColor: "#ffffff", borderColor: darkMode ? "#334155" : "#e2e8f0" }]}>
@@ -1784,11 +2136,11 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                   ) : shopUpiId ? (
                     <TouchableOpacity
                       activeOpacity={0.9}
-                      onLongPress={() => upiAutoDetectService.simulateTestPayment(total, "Google Pay")}
+                      onLongPress={() => upiAutoDetectService.simulateTestPayment(payableTotal, "Google Pay")}
                       delayLongPress={1200}
                     >
                       <QRCode
-                        value={`upi://pay?pa=${shopUpiId}&pn=${encodeURIComponent(shopName)}&am=${total.toFixed(2)}&cu=INR&tn=${encodeURIComponent('Restaurant Bill')}`}
+                        value={`upi://pay?pa=${shopUpiId}&pn=${encodeURIComponent(shopName)}&am=${payableTotal.toFixed(2)}&cu=INR&tn=${encodeURIComponent('Restaurant Bill')}`}
                         size={190}
                       />
                     </TouchableOpacity>
@@ -1916,6 +2268,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
       {/* RECEIPT MODAL */}
       <Modal visible={showReceiptModal} animationType="slide">
         <SafeAreaView style={{ flex: 1, backgroundColor: "#1e293b" }}>
+          <View style={[(isTablet || isLandscape) && { maxWidth: 580, width: "100%", alignSelf: "center", flex: 1 }, !(isTablet || isLandscape) && { flex: 1 }]}>
           <View style={{ flex: 1, margin: 16, borderRadius: 16, overflow: "hidden", backgroundColor: "#fff" }}>
             <WebView
               originWhitelist={["*"]}
@@ -1961,6 +2314,15 @@ export default function RestaurantSalesBilling({ navigation, route }) {
                     <span>GRAND TOTAL:</span>
                     <span>₹${Number(receiptTotal).toFixed(2)}</span>
                   </div>
+                  ${receiptCustomerMeta?.customer ? `
+                    <div class="divider"></div>
+                    <div style="font-size: 11px;">
+                      <div><b>Customer:</b> ${receiptCustomerMeta.customer.name} (${receiptCustomerMeta.customer.phone})</div>
+                      ${receiptCustomerMeta.discountAmount > 0 ? `<div><b>Loyalty Discount:</b> -${receiptCustomerMeta.redeemedPoints} pts (-₹${receiptCustomerMeta.discountAmount.toFixed(2)})</div>` : ""}
+                      ${receiptCustomerMeta.earnedPoints > 0 ? `<div><b>Points Earned:</b> +${receiptCustomerMeta.earnedPoints} pts (Bal: ${receiptCustomerMeta.customer.loyaltyPoints} pts)</div>` : ""}
+                      ${receiptCustomerMeta.creditBalance > 0 ? `<div><b>Pending Khata:</b> ₹${Number(receiptCustomerMeta.creditBalance).toFixed(2)}</div>` : ""}
+                    </div>
+                  ` : ""}
                   <div class="divider"></div>
                   <div class="center" style="margin-top: 12px; font-weight: bold;">${receiptFooter}</div>
                 </body>
@@ -1983,6 +2345,30 @@ export default function RestaurantSalesBilling({ navigation, route }) {
               <Text style={{ color: "#fff", fontWeight: "700" }}>Close</Text>
             </TouchableOpacity>
 
+            {receiptCustomerMeta?.customer?.phone && (
+              <TouchableOpacity
+                style={[styles.receiptBtn, { backgroundColor: "#0284c7" }]}
+                onPress={() => {
+                  const msg = buildWhatsAppBillMessage({
+                    shopName,
+                    customerName: receiptCustomerMeta.customer.name,
+                    billNo: currentBillNo,
+                    total: receiptTotal,
+                    paymentMode: receiptCustomerMeta.paymentMode,
+                    earnedPoints: receiptCustomerMeta.earnedPoints,
+                    totalPoints: receiptCustomerMeta.customer.loyaltyPoints,
+                    creditBalance: receiptCustomerMeta.creditBalance,
+                  });
+                  openWhatsAppMessage(receiptCustomerMeta.customer.phone, msg).catch((e) =>
+                    Alert.alert("WhatsApp Error", e.message)
+                  );
+                }}
+              >
+                <Icon name="whatsapp" size={18} color="#fff" style={{ marginRight: 6 }} />
+                <Text style={{ color: "#fff", fontWeight: "700" }}>WhatsApp</Text>
+              </TouchableOpacity>
+            )}
+
             <TouchableOpacity
               style={[styles.receiptBtn, { backgroundColor: "#16a34a" }]}
               onPress={() => triggerReceiptPrint(currentBillNo, currentBillDate)}
@@ -1991,13 +2377,14 @@ export default function RestaurantSalesBilling({ navigation, route }) {
               <Text style={{ color: "#fff", fontWeight: "700" }}>Print Receipt</Text>
             </TouchableOpacity>
           </View>
+          </View>
         </SafeAreaView>
       </Modal>
 
       {/* HOLD ORDER MODAL */}
       <Modal visible={showHoldModal} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.holdModalBox, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
+        <View style={[styles.modalBackdrop, { justifyContent: "center", alignItems: "center", padding: 20 }]}>
+          <View style={[styles.holdModalBox, (isTablet || isLandscape) && { maxWidth: 420 }, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
             <Text style={[styles.holdTitle, { color: darkMode ? theme.text : "#1e293b" }]}>
               Hold Order / Table No
             </Text>
@@ -2028,8 +2415,19 @@ export default function RestaurantSalesBilling({ navigation, route }) {
 
       {/* RESUME ORDER MODAL */}
       <Modal visible={showResumeModal} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.resumeModalBox, { backgroundColor: darkMode ? theme.card : "#ffffff" }]}>
+        <View
+          style={[
+            styles.modalBackdrop,
+            (isTablet || isLandscape) && { justifyContent: "center", alignItems: "center", padding: 20 },
+          ]}
+        >
+          <View
+            style={[
+              styles.resumeModalBox,
+              (isTablet || isLandscape) && { maxWidth: modalMaxWidth || 520 },
+              { backgroundColor: darkMode ? theme.card : "#ffffff" },
+            ]}
+          >
             <View style={styles.sheetHeader}>
               <Text style={[styles.sheetTitle, { color: darkMode ? theme.text : "#1e293b" }]}>
                 Pending Held Orders
@@ -2075,6 +2473,7 @@ export default function RestaurantSalesBilling({ navigation, route }) {
           <View
             style={[
               styles.checkoutCard,
+              (isTablet || isLandscape) && { maxWidth: 620 },
               {
                 maxHeight: "85%",
                 backgroundColor: darkMode ? theme.card : "#ffffff",
@@ -2334,6 +2733,28 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
     position: "relative",
+  },
+  headerIconBtnCompact: {
+    width: 32,
+    height: 32,
+    borderRadius: 9,
+  },
+  dockedBillPanel: {
+    borderLeftWidth: 1,
+    height: "100%",
+  },
+  dockedBillHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+  },
+  dockedBillTitle: {
+    fontSize: 17,
+    fontWeight: "800",
+    letterSpacing: -0.2,
   },
   badge: {
     position: "absolute",

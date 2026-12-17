@@ -55,13 +55,19 @@ import JournalEntry from "./src/screens/JournalEntry";
 import DemoLogin from "./src/screens/DemoLogin";
 import OrdersScreen from "./src/screens/OrdersScreen";
 import SettingsScreen from "./src/screens/SettingsScreen";
+import CustomersScreen from "./src/screens/CustomersScreen";
 import StaffCreationScreen from "./src/screens/StaffCreation";
 import StaffLoginScreen from "./src/screens/StaffLogin";
 import RestaurantSalesBilling from "./src/screens/restaurant/RestaurantSalesBilling";
+import ShopSalesBilling from "./src/screens/ShopSalesBilling";
 import AddFoodsScreen from "./src/screens/restaurant/AddFoodsScreen";
+import FoodScanScreen from "./src/screens/restaurant/FoodScanScreen";
 import RestaurantMenuScreen from "./src/screens/restaurant/RestaurantMenuScreen";
 import WaiterOrderScreen from "./src/screens/restaurant/WaiterOrderScreen";
 import KitchenDisplayScreen from "./src/screens/restaurant/KitchenDisplayScreen";
+import WasteManagementScreen from "./src/screens/WasteManagementScreen";
+import TerminalManagementScreen from "./src/screens/TerminalManagementScreen";
+import FinanceDashboardScreen from "./src/screens/FinanceDashboardScreen";
 
 // ======================================================
 // Notification Service
@@ -93,12 +99,17 @@ type RootStackParamList = {
   StaffCreation: undefined;
   Profile: undefined;
   Settings: undefined;
+  Customers: undefined;
   Orders: { orderId?: string; status?: string; appMode?: string };
   RestaurantBilling: undefined;
+  ShopBilling: undefined;
+  FoodScan: undefined;
   AddFoods: { editItem?: any } | undefined;
   RestaurantMenu: undefined;
   WaiterOrder: undefined;
   KitchenDisplay: undefined;
+  TerminalManagement: undefined;
+  FinanceDashboard: undefined;
 };
 
 type PendingNotificationNavigation = {
@@ -448,7 +459,7 @@ function App() {
             navigationRef.navigate(screen as any, params);
           }
         }
-      } catch (e) {
+      } catch {
         // bridge idle
       }
     }, 250);
@@ -495,6 +506,8 @@ function App() {
             <Stack.Screen name="PurchaseHistory" component={PurchaseHistory as any} />
             <Stack.Screen name="Inventory" component={InventoryScreen} />
             <Stack.Screen name="RestaurantBilling" component={RestaurantSalesBilling as any} />
+            <Stack.Screen name="ShopBilling" component={ShopSalesBilling as any} />
+            <Stack.Screen name="FoodScan" component={FoodScanScreen as any} />
             <Stack.Screen name="AddFoods" component={AddFoodsScreen as any} />
             <Stack.Screen name="RestaurantMenu" component={RestaurantMenuScreen as any} />
             <Stack.Screen name="WaiterOrder" component={WaiterOrderScreen as any} />
@@ -504,7 +517,11 @@ function App() {
             <Stack.Screen name="StaffCreation" component={StaffCreationScreen} />
             <Stack.Screen name="Profile" component={ProfileScreen} />
             <Stack.Screen name="Settings" component={SettingsScreen} />
+            <Stack.Screen name="Customers" component={CustomersScreen as any} />
             <Stack.Screen name="Orders" component={OrdersScreen} />
+            <Stack.Screen name="WasteManagement" component={WasteManagementScreen as any} />
+            <Stack.Screen name="TerminalManagement" component={TerminalManagementScreen as any} />
+            <Stack.Screen name="FinanceDashboard" component={FinanceDashboardScreen as any} />
           </Stack.Navigator>
         </NavigationContainer>
       </ThemeProvider>

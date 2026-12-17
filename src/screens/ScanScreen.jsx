@@ -33,23 +33,31 @@ import {
 import Icon from "react-native-vector-icons/MaterialCommunityIcons";
 
 import { auth, db, storage } from "../utils/firebaseConfig";
+import { useResponsiveLayout } from "../utils/responsive";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { launchImageLibrary, launchCamera } from 'react-native-image-picker';
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
 import { removeProductBackground, cleanupOldSegmentedImages } from "../utils/backgroundRemover";
 import { useTheme } from "../theme/ThemeContext";
 import AddFoodsScreen from "./restaurant/AddFoodsScreen";
+import FoodScanScreen from "./restaurant/FoodScanScreen";
 import { fetchAndCacheShopType, getCachedShopType, isRestaurantShop } from "../utils/restaurantMode";
 import {
   validateHSNCode,
   lookupHSNCode,
   searchHSNByProductDetails,
   suggestHSNCode,
+  resolveOrCreateHSN,
   getHSNDescription,
   getHSNEntry,
   deriveCategoryFromHSN,
+  extractSubcategoryItemsFromDescription,
   matchProductSearch,
 } from "../services/hsnService";
+import { lookupProductByBarcode, formatPredictedProductName } from "../services/barcodeLookupService";
+import { parseBillImage } from "../services/billScannerService";
+import { predictInventoryProductsFromPhoto } from "../services/productPhotoScannerService";
+import { getPlanLimits, normalizePlanName, isProductScannerLocked, isPurchaseScannerLocked } from "../utils/subscriptionService";
 
 // PROGRESS STEPPER ITEM COMPONENT
 const StepItem = ({ label, stepNumber, isCompleted, isLast }) => {
@@ -241,9 +249,20 @@ export const getMeasurementConfig = (category, unit) => {
   }
 };
 
-function RetailScanScreen({ navigation, route }) {
+function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, isPurchaseMode: propIsPurchaseMode }) {
+  const isRestaurantPurchase = Boolean(
+    propIsRestaurant || 
+    route?.params?.isRestaurant
+  ) && Boolean(
+    propIsPurchaseMode || 
+    route?.params?.isPurchase || 
+    route?.params?.mode === "purchase"
+  );
   const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const { isLandscape, isCompact, isShortLandscape, isPosSplit } = useResponsiveLayout();
+  const scanCameraHeight = isLandscape
+    ? Math.min(340, Math.max(115, Math.round(height * (isPosSplit ? 0.45 : 0.36))))
+    : Math.min(250, Math.max(148, Math.round(height * 0.26)));
 
   const { darkMode, theme } = useTheme();
   const { ScanBeep } = NativeModules;
@@ -254,6 +273,10 @@ function RetailScanScreen({ navigation, route }) {
   const device = useCameraDevice(cameraPosition);
   const [currentMode, setCurrentMode] = useState("local");
   const [userPlan, setUserPlan] = useState("Basic");
+  const normalizedPlan = normalizePlanName(userPlan);
+  const planInventoryLimit = userPlan === "Expired" ? 0 : getPlanLimits(normalizedPlan).inventoryLimit;
+  const productScannerLocked = isProductScannerLocked(normalizedPlan);
+  const purchaseScannerLocked = isPurchaseScannerLocked(normalizedPlan);
   const [items, setItems] = useState([]);
   const [scannedList, setScannedList] = useState([]);
   const [modalVisible, setModalVisible] = useState(false);
@@ -272,9 +295,17 @@ function RetailScanScreen({ navigation, route }) {
   const [subcategorySearch, setSubcategorySearch] = useState("");
   const [mainCategoriesLoading, setMainCategoriesLoading] = useState(true);
   const [subcategoriesLoading, setSubcategoriesLoading] = useState(false);
+  const [mainCategoryError, setMainCategoryError] = useState("");
+  const [savingMainCategory, setSavingMainCategory] = useState(false);
+  const savingMainCategoryRef = useRef(false);
   const [subcategoryError, setSubcategoryError] = useState("");
   const [savingSubcategory, setSavingSubcategory] = useState(false);
   const savingSubcategoryRef = useRef(false);
+  const isMainCategoryManuallySelectedRef = useRef(false);
+  const isSubcategoryManuallySelectedRef = useRef(false);
+  const prevMainCatForSubRef = useRef("");
+  const syncedHsnDescKeysRef = useRef(new Set());
+  const hsnSubcatSyncInFlightRef = useRef(new Map());
  
   const [editBrand, setEditBrand] = useState("");
   const [editImage, setEditImage] = useState("");
@@ -331,6 +362,7 @@ function RetailScanScreen({ navigation, route }) {
 
   // HSN CODE & CLASSIFICATION DESCRIPTION STATES
   const [predictHsnCode, setPredictHsnCode] = useState("");
+  const [isHsnManuallyEdited, setIsHsnManuallyEdited] = useState(false);
   const [predictDescription, setPredictDescription] = useState("");
   const [isDescriptionManuallyEdited, setIsDescriptionManuallyEdited] = useState(false);
   const [hsnValidationMessage, setHsnValidationMessage] = useState("");
@@ -348,9 +380,26 @@ function RetailScanScreen({ navigation, route }) {
   const [webSearchResults, setWebSearchResults] = useState([]);
   const [webSearchSearching, setWebSearchSearching] = useState(false);
 
+  // Bill / Document OCR Scanner States
+  const [billScanningLoading, setBillScanningLoading] = useState(false);
+  const [billScanStatusText, setBillScanStatusText] = useState("");
+  const [extractedBillModalVisible, setExtractedBillModalVisible] = useState(false);
+  const [extractedBillSupplier, setExtractedBillSupplier] = useState("");
+  const [extractedBillInvoiceNo, setExtractedBillInvoiceNo] = useState("");
+  const [extractedBillItems, setExtractedBillItems] = useState([]);
+
+  // Product Photo Visual Scanner States (Predict Existing Inventory Products)
+  const [photoProductScanningLoading, setPhotoProductScanningLoading] = useState(false);
+  const [photoProductScanStatusText, setPhotoProductScanStatusText] = useState("");
+  const [photoPredictedModalVisible, setPhotoPredictedModalVisible] = useState(false);
+  const [photoPredictedSupplier, setPhotoPredictedSupplier] = useState("");
+  const [photoPredictedItems, setPhotoPredictedItems] = useState([]);
+  const [photoUnmatchedCount, setPhotoUnmatchedCount] = useState(0);
+
   const isCameraActive = Boolean(
     isFocused &&
     cameraEnabled &&
+    !productScannerLocked &&
     !isTakingPhoto &&
     !predictModalVisible &&
     !modalVisible &&
@@ -358,7 +407,11 @@ function RetailScanScreen({ navigation, route }) {
     !webImageGridModal &&
     !limitModalVisible &&
     !newCategoryModal &&
-    !hsnSearchModalVisible
+    !hsnSearchModalVisible &&
+    !billScanningLoading &&
+    !extractedBillModalVisible &&
+    !photoProductScanningLoading &&
+    !photoPredictedModalVisible
   );
 
   // Headless Google Scraper State
@@ -434,35 +487,118 @@ function RetailScanScreen({ navigation, route }) {
     if (!termToSearch || !termToSearch.trim()) return;
     setWebSearchSearching(true);
      
-    const cleaned = termToSearch
+    let cleaned = termToSearch
       .replace(/\b\d+(\.\d+)?\s*(g|gm|gms|kg|ml|l|ltr|pcs|pack|pk)\b/gi, "")
       .replace(/[^\w\s]/gi, " ")
       .replace(/\s+/g, " ")
       .trim();
 
+    // Typo normalizer
+    cleaned = cleaned
+      .replace(/\bcoffe\b/gi, "coffee")
+      .replace(/\bchikken\b/gi, "chicken")
+      .replace(/\bchiken\b/gi, "chicken")
+      .replace(/\bmilkk\b/gi, "milk")
+      .replace(/\bpaal\b/gi, "milk")
+      .replace(/\buppu\b/gi, "salt")
+      .replace(/\bmuttai\b/gi, "egg")
+      .replace(/\bennai\b/gi, "cooking oil")
+      .replace(/\bsakkarai\b/gi, "sugar")
+      .replace(/\bkaapi\b/gi, "coffee")
+      .replace(/\bvengayam\b/gi, "onion")
+      .replace(/\bthakkali\b/gi, "tomato")
+      .replace(/\barisi\b/gi, "rice")
+      .replace(/\bmeen\b/gi, "fish")
+      .replace(/\bkoli\b/gi, "chicken");
+
     const targetTerm = cleaned || termToSearch.trim();
-     
+    const collectedImages = [];
+
+    // 1. Curated exact food & grocery image presets
+    const termLower = targetTerm.toLowerCase();
+    const MOBILE_GROCERY_PRESETS = {
+      coffee: "https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=500&auto=format&fit=crop&q=80",
+      salt: "https://images.unsplash.com/photo-1518110925495-5fe2fda0442c?w=500&auto=format&fit=crop&q=80",
+      chicken: "https://images.unsplash.com/photo-1587593810167-a84920ea0781?w=500&auto=format&fit=crop&q=80",
+      milk: "https://images.unsplash.com/photo-1550583724-b2692b85b150?w=500&auto=format&fit=crop&q=80",
+      bread: "https://images.unsplash.com/photo-1509440159596-0249088772ff?w=500&auto=format&fit=crop&q=80",
+      tea: "https://images.unsplash.com/photo-1576092768241-dec231879fc3?w=500&auto=format&fit=crop&q=80",
+      sugar: "https://images.unsplash.com/photo-1581441363689-1f3c3c414635?w=500&auto=format&fit=crop&q=80",
+      oil: "https://images.unsplash.com/photo-1474979266404-7eaacbcd87c5?w=500&auto=format&fit=crop&q=80",
+      egg: "https://images.unsplash.com/photo-1582722872445-44dc5f7e3c8f?w=500&auto=format&fit=crop&q=80",
+      butter: "https://images.unsplash.com/photo-1589985270826-4b7bb135bc9d?w=500&auto=format&fit=crop&q=80",
+      rice: "https://images.unsplash.com/photo-1586201375761-83865001e31c?w=500&auto=format&fit=crop&q=80",
+      tomato: "https://images.unsplash.com/photo-1592924357228-91a4daadcfea?w=500&auto=format&fit=crop&q=80",
+      onion: "https://images.unsplash.com/photo-1618512496248-a07fe83aa8cb?w=500&auto=format&fit=crop&q=80"
+    };
+    Object.entries(MOBILE_GROCERY_PRESETS).forEach(([k, url]) => {
+      if (termLower.includes(k) || k.includes(termLower)) {
+        collectedImages.push(url);
+      }
+    });
+
+    // 2. Open Food Facts API (Real product package & grocery images)
+    try {
+      const offUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(targetTerm)}&search_simple=1&action=process&json=1&page_size=12`;
+      const offRes = await fetch(offUrl);
+      if (offRes.ok) {
+        const offData = await offRes.json();
+        if (Array.isArray(offData?.products)) {
+          offData.products.forEach((p) => {
+            const img = p.image_front_url || p.image_url || p.selected_images?.front?.display?.en;
+            if (img && typeof img === "string" && img.startsWith("http")) {
+              collectedImages.push(img);
+            }
+          });
+        }
+      }
+    } catch (e) {
+      console.log("OFF error:", e);
+    }
+
+    // 3. Wikipedia API (Lead thumbnails)
+    try {
+      const wikiLeadUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=pageimages&format=json&pithumbsize=600&generator=prefixsearch&gpssearch=${encodeURIComponent(targetTerm)}&gpslimit=8&origin=*`;
+      const wikiLeadRes = await fetch(wikiLeadUrl);
+      if (wikiLeadRes.ok) {
+        const wikiLeadData = await wikiLeadRes.json();
+        if (wikiLeadData?.query?.pages) {
+          Object.values(wikiLeadData.query.pages).forEach((page) => {
+            if (page.thumbnail?.source) {
+              collectedImages.push(page.thumbnail.source);
+            }
+          });
+        }
+      }
+    } catch (e) {
+      console.log("Wiki lead error:", e);
+    }
+
+    // 4. Wikimedia Commons Image API (Files with gsrnamespace=6)
     try {
       const encoded = encodeURIComponent(targetTerm);
-      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encoded}&gsrlimit=20&prop=imageinfo&iiprop=url&format=json&origin=*`;
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encoded}&gsrnamespace=6&gsrlimit=15&prop=imageinfo&iiprop=url|thumburl&iiurlwidth=600&format=json&origin=*`;
       const wikiRes = await fetch(wikiUrl);
       const wikiData = await wikiRes.json();
-      const direct = [];
       if (wikiData?.query?.pages) {
         Object.values(wikiData.query.pages).forEach(page => {
-          if (page.imageinfo?.[0]?.url) {
-            const u = page.imageinfo[0].url;
-            if (!u.endsWith(".svg") && !u.endsWith(".tif")) direct.push(u);
+          if (page.imageinfo?.[0]) {
+            const u = page.imageinfo[0].thumburl || page.imageinfo[0].url;
+            if (u && !u.endsWith(".svg") && !u.endsWith(".tif")) {
+              collectedImages.push(u);
+            }
           }
         });
       }
-      if (direct.length > 0) {
-        setWebSearchResults(direct);
-        setPredictImages(prev => [...new Set([...direct, ...prev])]);
-        if (!predictSelectedImage) setPredictSelectedImage(direct[0]);
-      }
     } catch (e) {
       console.log("Wiki error:", e);
+    }
+
+    const uniqueImages = Array.from(new Set(collectedImages.filter(Boolean)));
+    if (uniqueImages.length > 0) {
+      setWebSearchResults(uniqueImages);
+      setPredictImages(prev => Array.from(new Set([...uniqueImages, ...prev])));
+      if (!predictSelectedImage) setPredictSelectedImage(uniqueImages[0]);
     }
 
     const googleSearchUrl = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(targetTerm + " product")}`;
@@ -470,7 +606,7 @@ function RetailScanScreen({ navigation, route }) {
 
     setTimeout(() => {
       setWebSearchSearching(false);
-    }, 4500);
+    }, 3500);
   };
 
   const handleOpenWebSearchModal = async () => {
@@ -627,6 +763,7 @@ function RetailScanScreen({ navigation, route }) {
     React.useCallback(() => {
       let active = true;
       if (!selectedMainCategory) {
+        prevMainCatForSubRef.current = "";
         setSharedSubcategories([]);
         setSelectedSubcategory("");
         setSubcategoriesLoading(false);
@@ -635,13 +772,21 @@ function RetailScanScreen({ navigation, route }) {
       }
 
       if (!mainCategories.some(category => category.id === selectedMainCategory)) {
+        if (mainCategoriesLoading) {
+          return undefined;
+        }
+        prevMainCatForSubRef.current = "";
         setSharedSubcategories([]);
         setSelectedSubcategory("");
         setSubcategoriesLoading(false);
         return undefined;
       }
 
-      setSharedSubcategories([]);
+      const mainChanged = prevMainCatForSubRef.current !== selectedMainCategory;
+      prevMainCatForSubRef.current = selectedMainCategory;
+      if (mainChanged) {
+        setSharedSubcategories([]);
+      }
       setSubcategoryError("");
       setSubcategoriesLoading(true);
       const unsubscribe = onSnapshot(
@@ -666,18 +811,78 @@ function RetailScanScreen({ navigation, route }) {
         active = false;
         unsubscribe();
       };
-    }, [selectedMainCategory, mainCategories])
+    }, [selectedMainCategory, mainCategories, mainCategoriesLoading])
   );
+
+  const normalizeCatName = (val) => String(val || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+
+  const addMainCategoryFromSearch = async () => {
+    const name = mainCategorySearch.trim().replace(/\s+/g, " ");
+    if (!name || savingMainCategoryRef.current) return;
+
+    const normalizedName = normalizeCatName(name);
+    const existing = mainCategories.find(category =>
+      normalizeCatName(category.name || category.categoryName) === normalizedName
+    );
+    if (existing) {
+      isMainCategoryManuallySelectedRef.current = true;
+      isSubcategoryManuallySelectedRef.current = false;
+      setSelectedMainCategory(existing.id);
+      setSelectedSubcategory("");
+      setSubcategorySearch("");
+      setMainCategorySearch("");
+      setMainCategoryOpen(false);
+      Keyboard.dismiss();
+      return;
+    }
+
+    savingMainCategoryRef.current = true;
+    setSavingMainCategory(true);
+    setMainCategoryError("");
+    try {
+      const categoriesRef = collection(db, "categories");
+      const latestSnapshot = await getDocs(categoriesRef);
+      const duplicate = latestSnapshot.docs.find(categoryDoc => {
+        const data = categoryDoc.data();
+        return normalizeCatName(data.name || data.categoryName) === normalizedName;
+      });
+
+      let targetId = "";
+      if (duplicate) {
+        targetId = duplicate.id;
+        setMainCategories(current => current.some(c => c.id === targetId) ? current : [...current, { id: targetId, ...duplicate.data() }]);
+      } else {
+        const created = await addDoc(categoriesRef, { name, createdAt: serverTimestamp() });
+        targetId = created.id;
+        setMainCategories(current => current.some(c => c.id === targetId) ? current : [...current, { id: targetId, name }]);
+      }
+
+      isMainCategoryManuallySelectedRef.current = true;
+      isSubcategoryManuallySelectedRef.current = false;
+      setSelectedMainCategory(targetId);
+      setSelectedSubcategory("");
+      setSubcategorySearch("");
+      setMainCategorySearch("");
+      setMainCategoryOpen(false);
+      Keyboard.dismiss();
+    } catch (error) {
+      setMainCategoryError("Could not add this category. Check your connection and try again.");
+    } finally {
+      savingMainCategoryRef.current = false;
+      setSavingMainCategory(false);
+    }
+  };
 
   const addSubcategoryFromSearch = async () => {
     const name = subcategorySearch.trim().replace(/\s+/g, " ");
     if (!name || !selectedMainCategory || savingSubcategoryRef.current) return;
 
-    const normalizedName = name.toLocaleLowerCase();
+    const normalizedName = normalizeCatName(name);
     const existing = sharedSubcategories.find(subcategory =>
-      String(subcategory.name || subcategory.categoryName || "").trim().replace(/\s+/g, " ").toLocaleLowerCase() === normalizedName
+      normalizeCatName(subcategory.name || subcategory.categoryName) === normalizedName
     );
     if (existing) {
+      isSubcategoryManuallySelectedRef.current = true;
       setSelectedSubcategory(existing.id);
       setSubcategorySearch("");
       setSubcategoryOpen(false);
@@ -693,14 +898,16 @@ function RetailScanScreen({ navigation, route }) {
       const latestSnapshot = await getDocs(subcategoriesRef);
       const duplicate = latestSnapshot.docs.find(subcategoryDoc => {
         const data = subcategoryDoc.data();
-        return String(data.name || data.categoryName || "").trim().replace(/\s+/g, " ").toLocaleLowerCase() === normalizedName;
+        return normalizeCatName(data.name || data.categoryName) === normalizedName;
       });
 
       if (duplicate) {
+        isSubcategoryManuallySelectedRef.current = true;
         setSelectedSubcategory(duplicate.id);
       } else {
         const created = await addDoc(subcategoriesRef, { name, createdAt: serverTimestamp() });
         setSharedSubcategories(current => [...current, { id: created.id, name }]);
+        isSubcategoryManuallySelectedRef.current = true;
         setSelectedSubcategory(created.id);
       }
       setSubcategorySearch("");
@@ -713,6 +920,196 @@ function RetailScanScreen({ navigation, route }) {
       setSavingSubcategory(false);
     }
   };
+
+  /**
+   * Automatically find or create Main Category and Subcategory in Firestore
+   * from an HSN resolution result, without overriding manual user selections.
+   */
+  const ensureCategoryAndSubcategoryFromHsn = async (resolved, { forceSubcategory = false } = {}) => {
+    if (!resolved) return { mainCategoryId: selectedMainCategory, mainCategoryName: "", subcategoryId: selectedSubcategory, subcategoryName: "" };
+    const targetMainName = (resolved.mainCategory || "").trim();
+    const targetSubName = (resolved.subcategory || resolved.mainCategory || "").trim();
+
+    let mainCatId = selectedMainCategory || "";
+    let mainCatName = "";
+
+    if (mainCatId) {
+      const currentCat = mainCategories.find(c => c.id === mainCatId);
+      mainCatName = currentCat?.name || currentCat?.categoryName || "";
+    }
+
+    try {
+      // 1. Auto-select or create Main Category if not already selected by user
+      if (!mainCatId && !isMainCategoryManuallySelectedRef.current && targetMainName) {
+        const normMain = normalizeCatName(targetMainName);
+        const normFull = normalizeCatName(resolved.category || resolved.fullCategory || "");
+        let matchedCat = mainCategories.find(c => {
+          const cNorm = normalizeCatName(c.name || c.categoryName);
+          return cNorm === normMain || (normFull && cNorm === normFull);
+        });
+
+        if (!matchedCat) {
+          const catsSnapshot = await getDocs(collection(db, "categories"));
+          const remoteDocs = catsSnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+          matchedCat = remoteDocs.find(c => {
+            const cNorm = normalizeCatName(c.name || c.categoryName);
+            return cNorm === normMain || (normFull && cNorm === normFull);
+          });
+          if (matchedCat) {
+            setMainCategories(current => current.some(c => c.id === matchedCat.id) ? current : [...current, matchedCat]);
+          }
+        }
+
+        if (matchedCat) {
+          mainCatId = matchedCat.id;
+          mainCatName = matchedCat.name || matchedCat.categoryName || targetMainName;
+        } else if (auth.currentUser) {
+          const createdCat = await addDoc(collection(db, "categories"), {
+            name: targetMainName,
+            createdAt: serverTimestamp(),
+          });
+          mainCatId = createdCat.id;
+          mainCatName = targetMainName;
+          setMainCategories(current => current.some(c => c.id === mainCatId) ? current : [...current, { id: mainCatId, name: mainCatName }]);
+        }
+
+        if (mainCatId) {
+          setSelectedMainCategory(mainCatId);
+        }
+      }
+
+      // 2. Auto-select or create Subcategory & HSN description subcategories under the active Main Category
+      let subId = selectedSubcategory || "";
+      let subName = "";
+      if (subId) {
+        const currentSub = sharedSubcategories.find(s => s.id === subId);
+        subName = currentSub?.name || currentSub?.categoryName || "";
+      }
+
+      const shouldResolveSub = Boolean(
+        mainCatId && targetSubName && (!subId || (forceSubcategory && !isSubcategoryManuallySelectedRef.current))
+      );
+      const descSubItems =
+        !isRestaurantPurchase && resolved.description
+          ? extractSubcategoryItemsFromDescription(resolved.description)
+          : [];
+      const descSyncKey =
+        mainCatId && descSubItems.length > 0
+          ? `${mainCatId}::${normalizeCatName(resolved.description)}`
+          : "";
+      const needsDescSync = Boolean(descSyncKey && !syncedHsnDescKeysRef.current.has(descSyncKey));
+
+      if ((shouldResolveSub || needsDescSync) && mainCatId && auth.currentUser) {
+        const priorSync = hsnSubcatSyncInFlightRef.current.get(mainCatId);
+        if (priorSync) {
+          try {
+            await priorSync;
+          } catch {
+            // Continue with fresh read below
+          }
+        }
+
+        const runSync = async () => {
+          const subRef = collection(db, "categories", mainCatId, "subcategories");
+          const subSnapshot = await getDocs(subRef);
+          const existingByNorm = new Map();
+
+          subSnapshot.docs.forEach((d) => {
+            const data = d.data();
+            const label = String(data.name || data.categoryName || "").trim();
+            const norm = normalizeCatName(label);
+            if (norm && !existingByNorm.has(norm)) {
+              existingByNorm.set(norm, { id: d.id, name: label });
+            }
+          });
+
+          const resolvedSubsToMerge = [];
+
+          if (shouldResolveSub) {
+            const normSub = normalizeCatName(targetSubName);
+            const existingSub = existingByNorm.get(normSub);
+            if (existingSub) {
+              subId = existingSub.id;
+              subName = existingSub.name || targetSubName;
+              resolvedSubsToMerge.push({ id: subId, name: subName });
+            } else {
+              const createdSub = await addDoc(subRef, {
+                name: targetSubName,
+                createdAt: serverTimestamp(),
+              });
+              subId = createdSub.id;
+              subName = targetSubName;
+              existingByNorm.set(normSub, { id: subId, name: subName });
+              resolvedSubsToMerge.push({ id: subId, name: subName });
+            }
+          }
+
+          if (descSubItems.length > 0 && descSyncKey && !syncedHsnDescKeysRef.current.has(descSyncKey)) {
+            for (const descLabel of descSubItems) {
+              const normDesc = normalizeCatName(descLabel);
+              if (!normDesc) continue;
+              const existingDesc = existingByNorm.get(normDesc);
+              if (existingDesc) {
+                resolvedSubsToMerge.push(existingDesc);
+              } else {
+                const createdDescSub = await addDoc(subRef, {
+                  name: descLabel,
+                  createdAt: serverTimestamp(),
+                });
+                const entry = { id: createdDescSub.id, name: descLabel };
+                existingByNorm.set(normDesc, entry);
+                resolvedSubsToMerge.push(entry);
+              }
+            }
+            syncedHsnDescKeysRef.current.add(descSyncKey);
+          }
+
+          if (resolvedSubsToMerge.length > 0) {
+            setSharedSubcategories((current) => {
+              const merged = [...current];
+              resolvedSubsToMerge.forEach((entry) => {
+                if (entry?.id && !merged.some((s) => s.id === entry.id)) {
+                  merged.push(entry);
+                }
+              });
+              return merged;
+            });
+          }
+
+          if (shouldResolveSub && subId) {
+            setSelectedSubcategory(subId);
+          }
+        };
+
+        const syncPromise = runSync();
+        hsnSubcatSyncInFlightRef.current.set(mainCatId, syncPromise);
+        try {
+          await syncPromise;
+        } finally {
+          if (hsnSubcatSyncInFlightRef.current.get(mainCatId) === syncPromise) {
+            hsnSubcatSyncInFlightRef.current.delete(mainCatId);
+          }
+        }
+      }
+
+      return {
+        mainCategoryId: mainCatId,
+        mainCategoryName: mainCatName || targetMainName,
+        subcategoryId: subId,
+        subcategoryName: subName || targetSubName,
+      };
+    } catch (err) {
+      console.log("Auto category/subcategory creation error:", err);
+      return {
+        mainCategoryId: mainCatId,
+        mainCategoryName: mainCatName || targetMainName,
+        subcategoryId: selectedSubcategory || "",
+        subcategoryName: targetSubName,
+      };
+    }
+  };
+  const ensureAutoCategoryRef = useRef(ensureCategoryAndSubcategoryFromHsn);
+  ensureAutoCategoryRef.current = ensureCategoryAndSubcategoryFromHsn;
 
   const user = auth.currentUser;
   const inventoryCollection = currentMode === "global" ? "global_inventory" : "inventory";
@@ -840,18 +1237,39 @@ function RetailScanScreen({ navigation, route }) {
     }
   };
 
+  const getPendingNewItemCount = () =>
+    scannedList.filter(
+      (s) => !items.some((i) => i.barcode && s.barcode && i.barcode === s.barcode)
+    ).length;
+
+  const getInventoryLimitMessage = (extraText = "") => {
+    if (userPlan === "Expired") {
+      return "Your subscription has expired. Please renew your plan in Subscriptions to add items.";
+    }
+    if (normalizedPlan === "Pro") {
+      return `Your current ${userPlan} plan allows a maximum of ${planInventoryLimit} items in inventory.${extraText}`;
+    }
+    return `Your current ${userPlan} plan allows a maximum of ${planInventoryLimit} items in inventory.${extraText} Please upgrade your plan for more items.`;
+  };
+
   // UNIFIED DUAL SCAN PROCESSOR (DIRECT ADD TO SCANNED LIST)
   const processIncomingBarcode = async (rawCode) => {
     const code = String(rawCode || "").trim();
     if (!code || code.length < 3) return;
+    if (productScannerLocked) {
+      Alert.alert(
+        "Scanner Locked",
+        `${normalizedPlan} plan has scanning locked. Add products manually using the + button.`
+      );
+      return;
+    }
 
-    const maxLimit = userPlan === "Expired" ? 0 : userPlan === "Pro" ? -1 : userPlan === "Premium" ? 200 : 10;
-    if (maxLimit !== -1 && items.length >= maxLimit) {
+    const maxLimit = planInventoryLimit;
+    if (maxLimit !== -1) {
       const existingItem = items.find(i => i.barcode === code);
-      if (!existingItem) {
-        setLimitMessage(userPlan === "Expired" 
-          ? "Your subscription has expired. Please renew your plan in Subscriptions to add items." 
-          : `Your current ${userPlan} plan allows a maximum of ${maxLimit} items in inventory. Please upgrade to Pro for unlimited storage.`);
+      const alreadyInScanned = scannedList.some(i => i.barcode === code);
+      if (!existingItem && !alreadyInScanned && (items.length + getPendingNewItemCount()) >= maxLimit) {
+        setLimitMessage(getInventoryLimitMessage());
         setLimitModalVisible(true);
         return;
       }
@@ -883,6 +1301,8 @@ function RetailScanScreen({ navigation, route }) {
       let fetchedSize = "";
       let fetchedHsnCode = "";
       let fetchedDescription = "";
+      let fetchedHsnCategory = "";
+      let fetchedHsnKeywords = [];
 
       if (user && inventoryRef) {
         const q = query(inventoryRef, where("barcode", "==", code));
@@ -904,26 +1324,12 @@ function RetailScanScreen({ navigation, route }) {
           fetchedSize = d.size || "";
           fetchedHsnCode = d.hsnCode || "";
           fetchedDescription = d.description || "";
+          fetchedHsnCategory = d.hsnCategory || "";
+          fetchedHsnKeywords = Array.isArray(d.hsnKeywords) ? d.hsnKeywords : [];
         }
       }
 
       const imageList = [];
-      const fetchJsonWithTimeout = async (url, timeoutMs = 4000) => {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const response = await fetch(url, {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            signal: controller.signal,
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          return await response.json();
-        } finally {
-          clearTimeout(timeoutId);
-        }
-      };
-
       const setIfMissing = (currentValue, newValue) => {
         if (currentValue && String(currentValue).trim()) return currentValue;
         if (typeof newValue === "string" && newValue.trim()) return newValue.trim();
@@ -936,42 +1342,53 @@ function RetailScanScreen({ navigation, route }) {
           if (typeof img !== "string") return;
           const clean = img.trim();
           if (clean && (clean.startsWith("http://") || clean.startsWith("https://"))) {
-            imageList.push(clean.replace("http://", "https://"));
+            imageList.push(clean.replace(/^http:\/\//i, "https://"));
           }
         });
       };
 
-      if (!fetchedName && (code.startsWith("978") || code.startsWith("979"))) {
+      if (fetchedImage) {
+        addImages([fetchedImage]);
+      }
+
+      if (!fetchedName || !fetchedBrand || !fetchedImage) {
         try {
-          const bookData = await fetchJsonWithTimeout(
-            `https://www.googleapis.com/books/v1/volumes?q=isbn:${encodeURIComponent(code)}`
-          );
-          if (bookData?.items?.length > 0) {
-            const info = bookData.items[0]?.volumeInfo || {};
-            fetchedName = setIfMissing(fetchedName, info.title);
-            fetchedBrand = setIfMissing(fetchedBrand, info.publisher || (Array.isArray(info.authors) ? info.authors.join(", ") : ""));
-            fetchedSub = setIfMissing(fetchedSub, info.subtitle || (Array.isArray(info.categories) ? info.categories[0] : ""));
-            addImages([info.imageLinks?.thumbnail, info.imageLinks?.smallThumbnail]);
+          const predicted = await lookupProductByBarcode(code);
+          if (predicted?.found) {
+            fetchedName = setIfMissing(fetchedName, predicted.name);
+            fetchedBrand = setIfMissing(fetchedBrand, predicted.brand);
+            fetchedSub = setIfMissing(fetchedSub, predicted.subName);
+            addImages(predicted.images);
+            if ((!fetchedUnitType || fetchedUnitType === "Qty") && predicted.unitType) {
+              fetchedUnitType = predicted.unitType;
+            }
+            if (!fetchedSize && predicted.size) {
+              fetchedSize = predicted.size;
+            }
           }
         } catch (e) {
-          console.log("Books API:", e?.message);
+          console.log("Multi-API Barcode Lookup Error:", e?.message || e);
         }
       }
 
-      if (!fetchedName) {
+      if (!fetchedHsnCode && !isRestaurantPurchase && (fetchedName || fetchedBrand)) {
         try {
-          const offData = await fetchJsonWithTimeout(
-            `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`
-          );
-          if (offData?.status === 1 && offData?.product) {
-            const p = offData.product;
-            fetchedName = setIfMissing(fetchedName, p.product_name || p.product_name_en || p.product_name_in || p.generic_name);
-            fetchedBrand = setIfMissing(fetchedBrand, p.brands || p.brand_owner);
-            fetchedSub = setIfMissing(fetchedSub, p.generic_name || p.quantity || p.categories);
-            addImages([p.image_front_url, p.image_front_small_url, p.image_front_thumb_url, p.image_url]);
+          const resolvedHsn = await resolveOrCreateHSN({
+            category: fetchedCategoryName !== "General" ? fetchedCategoryName : "",
+            subcategory: fetchedSubcategoryName,
+            brand: fetchedBrand,
+            productName: fetchedName,
+          });
+          if (resolvedHsn?.hsnCode) {
+            fetchedHsnCode = resolvedHsn.hsnCode;
+            fetchedDescription = setIfMissing(fetchedDescription, resolvedHsn.description);
+            fetchedHsnCategory = setIfMissing(fetchedHsnCategory, resolvedHsn.category);
+            if (fetchedHsnKeywords.length === 0 && Array.isArray(resolvedHsn.keywords)) {
+              fetchedHsnKeywords = resolvedHsn.keywords;
+            }
           }
         } catch (e) {
-          console.log("OFF API:", e?.message);
+          console.log("Barcode HSN auto-resolve notice:", e?.message || e);
         }
       }
 
@@ -980,7 +1397,7 @@ function RetailScanScreen({ navigation, route }) {
         fetchedImage = uniqueImgs[0];
       }
 
-      const finalCompiledName = fetchedSub.trim() ? `${fetchedName.trim()} (${fetchedSub.trim()})` : fetchedName.trim();
+      const finalCompiledName = formatPredictedProductName(fetchedName, fetchedSub);
 
       const newItem = {
         barcode: code,
@@ -988,6 +1405,7 @@ function RetailScanScreen({ navigation, route }) {
         brand: fetchedBrand || "",
         subName: fetchedSub || "",
         image: fetchedImage || "",
+        suggestedImages: uniqueImgs,
         purchasePrice: fetchedPurchasePrice,
         salesPrice: fetchedSalesPrice,
         qty: 1,
@@ -1000,6 +1418,8 @@ function RetailScanScreen({ navigation, route }) {
         size: fetchedSize,
         hsnCode: fetchedHsnCode,
         description: fetchedDescription,
+        hsnCategory: fetchedHsnCategory,
+        hsnKeywords: fetchedHsnKeywords,
       };
 
       setScannedList(prev => {
@@ -1192,12 +1612,314 @@ function RetailScanScreen({ navigation, route }) {
     );
   };
 
+  // 📄 BILL / INVOICE DOCUMENT SCANNER HANDLERS
+  const handleOpenDocumentScanOptions = () => {
+    if (purchaseScannerLocked) {
+      Alert.alert(
+        "Purchase Scanner Locked",
+        `${normalizedPlan} plan has purchase scanning locked. Add products manually instead.`
+      );
+      return;
+    }
+    Alert.alert(
+      "Scan Purchase Bill / Invoice 📄",
+      "Capture or choose an invoice photo to automatically extract all product items, quantities, and rates",
+      [
+        {
+          text: "📷 Take Photo",
+          onPress: () => {
+            setIsTakingPhoto(true);
+            setTimeout(() => {
+              launchCamera(
+                { mediaType: "photo", quality: 0.85, includeBase64: true },
+                async (response) => {
+                  setIsTakingPhoto(false);
+                  if (response.didCancel || response.errorCode) {
+                    if (response.errorMessage) console.log("[BillScan] Camera error:", response.errorMessage);
+                    return;
+                  }
+                  if (response.assets && response.assets.length > 0) {
+                    await handleProcessBillPhoto(response.assets[0]);
+                  }
+                }
+              );
+            }, 300);
+          },
+        },
+        {
+          text: "🖼️ Choose from Gallery",
+          onPress: () => {
+            launchImageLibrary(
+              { mediaType: "photo", quality: 0.85, includeBase64: true },
+              async (response) => {
+                if (response.didCancel || response.errorCode) return;
+                if (response.assets && response.assets.length > 0) {
+                  await handleProcessBillPhoto(response.assets[0]);
+                }
+              }
+            );
+          },
+        },
+        { text: "Cancel", style: "cancel" },
+      ]
+    );
+  };
+
+  const handleProcessBillPhoto = async (asset) => {
+    if (!asset) return;
+    setBillScanningLoading(true);
+    setBillScanStatusText("Scanning purchase bill with AI OCR...");
+
+    try {
+      const result = await parseBillImage({
+        imageUri: asset.uri,
+        base64: asset.base64,
+      });
+
+      if (!result.success || !result.items || result.items.length === 0) {
+        setBillScanningLoading(false);
+        Alert.alert(
+          "Bill Scan Notice",
+          result.error || "No readable items could be detected from this bill photo. Please ensure the bill is flat, clear, well-lit, and try again."
+        );
+        return;
+      }
+
+      // Check plan inventory limits
+      const maxLimit = planInventoryLimit;
+      if (maxLimit !== -1) {
+        const newBillItemsCount = result.items.filter(
+          (b) =>
+            !(b.barcode && items.some((i) => i.barcode === b.barcode)) &&
+            !(b.barcode && scannedList.some((s) => s.barcode === b.barcode))
+        ).length;
+        if ((items.length + getPendingNewItemCount() + newBillItemsCount) > maxLimit) {
+          setBillScanningLoading(false);
+          setLimitMessage(
+            getInventoryLimitMessage(` Adding ${result.items.length} items from this bill will exceed your limit.`)
+          );
+          setLimitModalVisible(true);
+          return;
+        }
+      }
+
+      if (result.supplierName && result.supplierName !== "Walk-in Supplier") {
+        setExtractedBillSupplier(result.supplierName);
+      } else {
+        setExtractedBillSupplier(supplierName || "Walk-in Supplier");
+      }
+
+      setExtractedBillInvoiceNo(result.invoiceNo || "");
+      setExtractedBillItems(result.items);
+      setBillScanningLoading(false);
+      setExtractedBillModalVisible(true);
+      ScanBeep?.beep?.();
+    } catch (err) {
+      console.log("Bill scanning error:", err);
+      setBillScanningLoading(false);
+      Alert.alert("Scan Error", err?.message || "Failed to process bill image.");
+    }
+  };
+
+  const updateExtractedItem = (index, field, value) => {
+    setExtractedBillItems(prev => {
+      const updated = [...prev];
+      if (updated[index]) {
+        updated[index] = { ...updated[index], [field]: value };
+      }
+      return updated;
+    });
+  };
+
+  const deleteExtractedItem = (index) => {
+    setExtractedBillItems(prev => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleConfirmExtractedBill = () => {
+    if (!extractedBillItems || extractedBillItems.length === 0) {
+      setExtractedBillModalVisible(false);
+      return;
+    }
+
+    if (extractedBillSupplier && extractedBillSupplier.trim()) {
+      setSupplierName(extractedBillSupplier.trim());
+    }
+
+    setScannedList(prev => {
+      return [...prev, ...extractedBillItems];
+    });
+
+    setExtractedBillModalVisible(false);
+    setExtractedBillItems([]);
+    focusGunScanner();
+    Alert.alert(
+      "Items Added 🎉",
+      `${extractedBillItems.length} items from the bill have been added to your Scanned Items list! You can review or edit them before recording purchase.`
+    );
+  };
+
+  // 📸 PRODUCT PHOTO VISUAL SCANNER HANDLERS (MATCH EXISTING INVENTORY PRODUCTS)
+  const handleOpenProductPhotoScanOptions = () => {
+    if (purchaseScannerLocked) {
+      Alert.alert(
+        "Purchase Scanner Locked",
+        `${normalizedPlan} plan has purchase scanning locked. Add products manually instead.`
+      );
+      return;
+    }
+    if (!items || items.length === 0) {
+      Alert.alert(
+        "No Inventory Products",
+        "Your inventory is empty. Add products to inventory first before scanning arranged products."
+      );
+      return;
+    }
+    Alert.alert(
+      "Scan Arranged Products 📸",
+      "Arrange your existing inventory products on a table or floor and take a photo to predict them and load their stored details",
+      [
+        {
+          text: "📷 Take Photo",
+          onPress: () => {
+            setIsTakingPhoto(true);
+            setTimeout(() => {
+              launchCamera(
+                { mediaType: "photo", quality: 0.85, includeBase64: true },
+                async (response) => {
+                  setIsTakingPhoto(false);
+                  if (response.didCancel || response.errorCode) {
+                    if (response.errorMessage) console.log("[ProductPhotoScan] Camera error:", response.errorMessage);
+                    return;
+                  }
+                  if (response.assets && response.assets.length > 0) {
+                    await handleProcessProductPhoto(response.assets[0]);
+                  }
+                }
+              );
+            }, 300);
+          },
+        },
+        {
+          text: "🖼️ Choose from Gallery",
+          onPress: () => {
+            launchImageLibrary(
+              { mediaType: "photo", quality: 0.85, includeBase64: true },
+              async (response) => {
+                if (response.didCancel || response.errorCode) return;
+                if (response.assets && response.assets.length > 0) {
+                  await handleProcessProductPhoto(response.assets[0]);
+                }
+              }
+            );
+          },
+        },
+        { text: "Cancel", style: "cancel" },
+      ]
+    );
+  };
+
+  const handleProcessProductPhoto = async (asset) => {
+    if (!asset) return;
+    setPhotoProductScanningLoading(true);
+    setPhotoProductScanStatusText("Matching arranged products with your stored inventory...");
+
+    try {
+      const result = await predictInventoryProductsFromPhoto({
+        imageUri: asset.uri,
+        base64: asset.base64,
+        inventoryItems: items,
+        mimeType: asset.type || "image/jpeg",
+      });
+
+      if (!result.success || !result.items || result.items.length === 0) {
+        setPhotoProductScanningLoading(false);
+        Alert.alert(
+          "No Matching Products Found",
+          result.error || "Could not match any products in this photo with your stored inventory. Ensure labels are visible and try again."
+        );
+        return;
+      }
+
+      setPhotoPredictedSupplier(supplierName || "");
+      setPhotoPredictedItems(result.items);
+      setPhotoUnmatchedCount(result.unmatchedCount || 0);
+      setPhotoProductScanningLoading(false);
+      setPhotoPredictedModalVisible(true);
+      ScanBeep?.beep?.();
+    } catch (err) {
+      console.log("[ProductPhotoScan] Error:", err);
+      setPhotoProductScanningLoading(false);
+      Alert.alert("Scan Error", err?.message || "Failed to identify products from photo.");
+    }
+  };
+
+  const updatePhotoPredictedItem = (index, field, value) => {
+    setPhotoPredictedItems(prev => {
+      const updated = [...prev];
+      if (updated[index]) {
+        updated[index] = { ...updated[index], [field]: value };
+      }
+      return updated;
+    });
+  };
+
+  const deletePhotoPredictedItem = (index) => {
+    setPhotoPredictedItems(prev => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleConfirmPhotoPredictedItems = () => {
+    if (!photoPredictedItems || photoPredictedItems.length === 0) {
+      setPhotoPredictedModalVisible(false);
+      return;
+    }
+
+    if (photoPredictedSupplier && photoPredictedSupplier.trim()) {
+      setSupplierName(photoPredictedSupplier.trim());
+    }
+
+    const sanitizedItems = photoPredictedItems.map(({ currentStock, confidence, ...rest }) => ({
+      ...rest,
+      qty: Math.max(1, Number(rest.qty) || 1),
+      purchasePrice: Math.max(0, Number(rest.purchasePrice) || 0),
+      salesPrice: Math.max(0, Number(rest.salesPrice) || 0),
+    }));
+
+    setScannedList(prev => {
+      const next = [...prev];
+      sanitizedItems.forEach((pred) => {
+        const matchIndex = next.findIndex(
+          (i) => (pred.barcode && i.barcode === pred.barcode) || (pred.id && i.id === pred.id)
+        );
+        if (matchIndex >= 0) {
+          next[matchIndex] = {
+            ...next[matchIndex],
+            qty: (Number(next[matchIndex].qty) || 1) + pred.qty,
+            purchasePrice: pred.purchasePrice,
+            salesPrice: pred.salesPrice,
+          };
+        } else {
+          next.push(pred);
+        }
+      });
+      return next;
+    });
+
+    const addedCount = sanitizedItems.length;
+    setPhotoPredictedModalVisible(false);
+    setPhotoPredictedItems([]);
+    setPhotoUnmatchedCount(0);
+    focusGunScanner();
+    Alert.alert(
+      "Products Added 🎉",
+      `${addedCount} predicted inventory ${addedCount === 1 ? "product has" : "products have"} been added to your Scanned Items list! You can review or record purchase as usual.`
+    );
+  };
+
   // 🏷️ HSN Code & Classification Logic
-  // 1. Contextual suggestion debounced effect
+  // 1. Contextual auto-creation & suggestion debounced effect for all products
   useEffect(() => {
     if (!predictModalVisible) return;
-    // If user has already entered an HSN code, preserve their code
-    if (predictHsnCode && predictHsnCode.trim().length > 0) return;
+    if (!predictName.trim() && !selectedMainCategory && !selectedSubcategory) return;
 
     const timer = setTimeout(async () => {
       const selectedCat = mainCategories.find(c => c.id === selectedMainCategory);
@@ -1206,27 +1928,53 @@ function RetailScanScreen({ navigation, route }) {
       const subName = selectedSub?.name || selectedSub?.categoryName || "";
 
       try {
-        const { suggestion, candidates } = await suggestHSNCode({
+        const resolved = await resolveOrCreateHSN({
           category: catName,
           subcategory: subName,
           brand: predictBrand,
           productName: predictName,
         });
 
-        if (suggestion) {
-          setHsnSuggestedItem(suggestion);
-          setHsnAmbiguousCandidates(candidates);
+        if (resolved) {
+          setHsnSuggestedItem(resolved);
+          setHsnAmbiguousCandidates(resolved.candidates || []);
+
+          if (!isHsnManuallyEdited && !isRestaurantPurchase) {
+            setPredictHsnCode(resolved.hsnCode);
+            setHsnValidationMessage("");
+            if (!isDescriptionManuallyEdited && resolved.description) {
+              setPredictDescription(resolved.description);
+            }
+          }
+
+          const hasUnsyncedDescription = Boolean(
+            !isRestaurantPurchase &&
+              resolved.description &&
+              (!selectedMainCategory ||
+                !syncedHsnDescKeysRef.current.has(
+                  `${selectedMainCategory}::${normalizeCatName(resolved.description)}`
+                ))
+          );
+
+          if (
+            predictName.trim().length >= 3 &&
+            (!selectedMainCategory ||
+              (!selectedSubcategory && !isSubcategoryManuallySelectedRef.current) ||
+              hasUnsyncedDescription)
+          ) {
+            await ensureAutoCategoryRef.current(resolved, { forceSubcategory: true });
+          }
         } else {
           setHsnSuggestedItem(null);
           setHsnAmbiguousCandidates([]);
         }
       } catch (e) {
-        console.log("HSN suggestion error:", e);
+        console.log("HSN auto-resolution error:", e);
       }
-    }, 350);
+    }, 550);
 
     return () => clearTimeout(timer);
-  }, [predictModalVisible, predictName, selectedMainCategory, selectedSubcategory, predictBrand, predictHsnCode, mainCategories, sharedSubcategories]);
+  }, [predictModalVisible, predictName, selectedMainCategory, selectedSubcategory, predictBrand, isHsnManuallyEdited, isDescriptionManuallyEdited, isRestaurantPurchase, mainCategories, sharedSubcategories]);
 
   // 2. Debounced official description lookup when user types a valid HSN code
   useEffect(() => {
@@ -1246,6 +1994,18 @@ function RetailScanScreen({ navigation, route }) {
           if (!isDescriptionManuallyEdited) {
             setPredictDescription(res.description);
           }
+          if (predictModalVisible && !isRestaurantPurchase) {
+            const derived = deriveCategoryFromHSN(validation.code);
+            await ensureAutoCategoryRef.current(
+              {
+                mainCategory: derived.mainCategory,
+                subcategory: derived.subcategory,
+                category: derived.fullCategory,
+                description: res.description,
+              },
+              { forceSubcategory: !isSubcategoryManuallySelectedRef.current }
+            );
+          }
         }
       } catch (err) {
         console.log("HSN lookup error:", err);
@@ -1255,10 +2015,11 @@ function RetailScanScreen({ navigation, route }) {
     }, 400);
 
     return () => clearTimeout(timer);
-  }, [predictHsnCode, isDescriptionManuallyEdited]);
+  }, [predictModalVisible, predictHsnCode, isDescriptionManuallyEdited, isRestaurantPurchase]);
 
   const handleHsnTextChange = (val) => {
     setPredictHsnCode(val);
+    setIsHsnManuallyEdited(true);
     if (val.trim()) {
       const validation = validateHSNCode(val);
       if (!validation.isValid) {
@@ -1276,35 +2037,30 @@ function RetailScanScreen({ navigation, route }) {
     setIsDescriptionManuallyEdited(true);
   };
 
-  const applySuggestedHsn = (suggested) => {
+  const applySuggestedHsn = async (suggested) => {
     if (!suggested) return;
+    setIsHsnManuallyEdited(true);
     setPredictHsnCode(suggested.hsnCode);
     if (!isDescriptionManuallyEdited) {
       setPredictDescription(suggested.description);
     }
     setHsnValidationMessage("");
-    // Automatically associate category and subcategory in background
+    // Automatically associate/create category and subcategory
     if (suggested.hsnCode) {
       const derived = deriveCategoryFromHSN(suggested.hsnCode);
-      if (!selectedMainCategory && mainCategories?.length > 0) {
-        const matchedCat = mainCategories.find(c => {
-          const cName = (c.name || c.categoryName || "").toLowerCase().trim();
-          return (
-            cName === (derived.mainCategory || "").toLowerCase().trim() ||
-            cName === (derived.fullCategory || "").toLowerCase().trim() ||
-            cName === (derived.subcategory || "").toLowerCase().trim()
-          );
-        });
-        if (matchedCat) {
-          setSelectedMainCategory(matchedCat.id);
-        }
-      }
+      await ensureCategoryAndSubcategoryFromHsn({
+        mainCategory: suggested.mainCategory || derived.mainCategory,
+        subcategory: suggested.subcategory || derived.subcategory,
+        category: suggested.category || derived.fullCategory,
+        description: suggested.description || derived.description,
+      });
     }
     setHsnSuggestedItem(null);
   };
 
   const handleClearHsn = () => {
     setPredictHsnCode("");
+    setIsHsnManuallyEdited(true);
     setHsnValidationMessage("");
     if (!isDescriptionManuallyEdited) {
       setPredictDescription("");
@@ -1348,29 +2104,23 @@ function RetailScanScreen({ navigation, route }) {
     }
   };
 
-  const handleSelectHsnResult = (item) => {
+  const handleSelectHsnResult = async (item) => {
+    setIsHsnManuallyEdited(true);
     setPredictHsnCode(item.hsnCode);
     setPredictDescription(item.description);
     setIsDescriptionManuallyEdited(false);
     setHsnValidationMessage("");
-    // Automatically associate category and subcategory in background
+    setHsnSearchModalVisible(false);
+    // Automatically associate/create category and subcategory
     if (item.hsnCode) {
       const derived = deriveCategoryFromHSN(item.hsnCode);
-      if (!selectedMainCategory && mainCategories?.length > 0) {
-        const matchedCat = mainCategories.find(c => {
-          const cName = (c.name || c.categoryName || "").toLowerCase().trim();
-          return (
-            cName === (derived.mainCategory || "").toLowerCase().trim() ||
-            cName === (derived.fullCategory || "").toLowerCase().trim() ||
-            cName === (derived.subcategory || "").toLowerCase().trim()
-          );
-        });
-        if (matchedCat) {
-          setSelectedMainCategory(matchedCat.id);
-        }
-      }
+      await ensureCategoryAndSubcategoryFromHsn({
+        mainCategory: derived.mainCategory,
+        subcategory: derived.subcategory,
+        category: derived.fullCategory,
+        description: item.description || derived.description,
+      });
     }
-    setHsnSearchModalVisible(false);
   };
 
   const handleConfirmPredictedProduct = async () => {
@@ -1387,13 +2137,12 @@ function RetailScanScreen({ navigation, route }) {
       return;
     }
 
-    const maxLimit = userPlan === "Expired" ? 0 : userPlan === "Pro" ? -1 : userPlan === "Premium" ? 200 : 10;
-    if (maxLimit !== -1 && items.length >= maxLimit) {
+    const maxLimit = planInventoryLimit;
+    if (maxLimit !== -1) {
       const existing = items.find(i => i.barcode === predictBarcode);
-      if (!existing) {
-        setLimitMessage(userPlan === "Expired" 
-          ? "Your subscription has expired. Please renew your plan in Subscriptions to add items." 
-          : `Your current ${userPlan} plan allows a maximum of ${maxLimit} items in inventory. Please upgrade to Pro for unlimited storage.`);
+      const alreadyInScanned = scannedList.some(i => i.barcode === predictBarcode);
+      if (!existing && !alreadyInScanned && (items.length + getPendingNewItemCount()) >= maxLimit) {
+        setLimitMessage(getInventoryLimitMessage());
         setLimitModalVisible(true);
         return;
       }
@@ -1404,39 +2153,75 @@ function RetailScanScreen({ navigation, route }) {
       finalImageUrl = await uploadImageToStorage(predictSelectedImage);
     }
 
-    const compiledDisplayName = predictSubName.trim()
-      ? `${predictName.trim()} (${predictSubName.trim()})`
-      : predictName.trim();
+    const compiledDisplayName = formatPredictedProductName(predictName, predictSubName);
 
     const pPrice = Number(predictPurchasePrice) || 0;
-    const sPrice = Number(predictSalesPrice) || 0;
-    const pQty = Number(predictQty) || 1;
-
-    let finalHsnCode = (predictHsnCode || "").trim();
-    if (!finalHsnCode && hsnSuggestedItem?.hsnCode) {
-      finalHsnCode = hsnSuggestedItem.hsnCode;
+    let sPrice = Number(predictSalesPrice) || 0;
+    if (isRestaurantPurchase && sPrice <= 0) {
+      sPrice = pPrice;
     }
-    const derivedHsn = deriveCategoryFromHSN(finalHsnCode);
+    const pQty = Number(predictQty) || 1;
 
     const selectedMainCategoryData = mainCategories.find(category => category.id === selectedMainCategory);
     const selectedSubcategoryData = sharedSubcategories.find(subcategory => subcategory.id === selectedSubcategory);
+    const currentCatName = selectedMainCategoryData?.name || selectedMainCategoryData?.categoryName || "";
+    const currentSubName = selectedSubcategoryData?.name || selectedSubcategoryData?.categoryName || "";
 
-    let savedCategoryName = selectedMainCategoryData?.name || selectedMainCategoryData?.categoryName || "";
+    let finalHsnCode = (predictHsnCode || "").trim();
+    let resolvedForSave = null;
+    if (!finalHsnCode) {
+      resolvedForSave = await resolveOrCreateHSN({
+        category: currentCatName,
+        subcategory: currentSubName,
+        brand: predictBrand,
+        productName: predictName,
+      });
+      if (resolvedForSave?.hsnCode) {
+        finalHsnCode = resolvedForSave.hsnCode;
+      } else if (hsnSuggestedItem?.hsnCode) {
+        finalHsnCode = hsnSuggestedItem.hsnCode;
+      }
+    }
+
+    const derivedHsn = deriveCategoryFromHSN(finalHsnCode);
+    const categoryPayload = resolvedForSave || {
+      mainCategory: derivedHsn.mainCategory,
+      subcategory: derivedHsn.subcategory,
+      category: derivedHsn.fullCategory,
+      description: derivedHsn.description,
+    };
+
+    let resolvedMainCatId = selectedMainCategory || "";
+    let resolvedSubCatId = selectedSubcategory || "";
+    let savedCategoryName = currentCatName;
+    let savedSubcategoryName = currentSubName;
+
+    if (!resolvedMainCatId || !resolvedSubCatId || (!isRestaurantPurchase && categoryPayload.description)) {
+      const synced = await ensureCategoryAndSubcategoryFromHsn(categoryPayload);
+      if (!resolvedMainCatId && synced.mainCategoryId) {
+        resolvedMainCatId = synced.mainCategoryId;
+        savedCategoryName = synced.mainCategoryName || savedCategoryName;
+      }
+      if (!resolvedSubCatId && synced.subcategoryId) {
+        resolvedSubCatId = synced.subcategoryId;
+        savedSubcategoryName = synced.subcategoryName || savedSubcategoryName;
+      }
+    }
+
     if (!savedCategoryName || savedCategoryName === "General") {
-      if (derivedHsn.fullCategory && derivedHsn.fullCategory !== "General") {
-        savedCategoryName = derivedHsn.fullCategory;
+      if (categoryPayload.category && categoryPayload.category !== "General") {
+        savedCategoryName = categoryPayload.mainCategory || categoryPayload.category;
       } else {
         savedCategoryName = "General";
       }
     }
 
-    let savedSubcategoryName = selectedSubcategoryData?.name || selectedSubcategoryData?.categoryName || "";
-    if (!savedSubcategoryName && derivedHsn.subcategory) {
-      savedSubcategoryName = derivedHsn.subcategory;
+    if (!savedSubcategoryName && (categoryPayload.subcategory || derivedHsn.subcategory)) {
+      savedSubcategoryName = categoryPayload.subcategory || derivedHsn.subcategory;
     }
 
     const finalSubName = predictSubName.trim();
-    const finalDesc = (predictDescription || "").trim() || derivedHsn.description || "";
+    const finalDesc = (predictDescription || "").trim() || categoryPayload.description || derivedHsn.description || "";
 
     try {
       const q = query(collection(db, "users", user.uid, inventoryCollection), where("barcode", "==", predictBarcode));
@@ -1452,9 +2237,9 @@ function RetailScanScreen({ navigation, route }) {
 
         await updateDoc(doc(db, "users", user.uid, inventoryCollection, savedDocId), {
           category: savedCategoryName,
-          categoryId: selectedMainCategory || "",
+          categoryId: resolvedMainCatId,
           categoryName: savedCategoryName,
-          subcategoryId: selectedSubcategory || "",
+          subcategoryId: resolvedSubCatId,
           subcategoryName: savedSubcategoryName,
           itemName: compiledDisplayName,
           brand: predictBrand,
@@ -1469,7 +2254,7 @@ function RetailScanScreen({ navigation, route }) {
           supplierName: supplierName || existingData.supplierName || "Walk-in Supplier",
           hsnCode: finalHsnCode,
           description: finalDesc,
-          hsnCategory: derivedHsn.fullCategory || "",
+          hsnCategory: derivedHsn.fullCategory || categoryPayload.category || "",
           hsnKeywords: derivedHsn.keywords || [],
           updatedAt: serverTimestamp()
         });
@@ -1487,14 +2272,14 @@ function RetailScanScreen({ navigation, route }) {
           unitType: predictUnitType,
           size: predictSize,
           category: savedCategoryName,
-          categoryId: selectedMainCategory || "",
+          categoryId: resolvedMainCatId,
           categoryName: savedCategoryName,
-          subcategoryId: selectedSubcategory || "",
+          subcategoryId: resolvedSubCatId,
           subcategoryName: savedSubcategoryName,
           supplierName: supplierName || "Walk-in Supplier",
           hsnCode: finalHsnCode,
           description: finalDesc,
-          hsnCategory: derivedHsn.fullCategory || "",
+          hsnCategory: derivedHsn.fullCategory || categoryPayload.category || "",
           hsnKeywords: derivedHsn.keywords || [],
           isOnlineSaleEnabled: true,
           createdAt: serverTimestamp()
@@ -1514,15 +2299,15 @@ function RetailScanScreen({ navigation, route }) {
         salesPrice: sPrice,
         qty: pQty,
         category: savedCategoryName,
-        categoryId: selectedMainCategory || "",
+        categoryId: resolvedMainCatId,
         categoryName: savedCategoryName,
-        subcategoryId: selectedSubcategory || "",
+        subcategoryId: resolvedSubCatId,
         subcategoryName: savedSubcategoryName,
         unitType: predictUnitType,
         size: predictSize,
         hsnCode: finalHsnCode,
         description: finalDesc,
-        hsnCategory: derivedHsn.fullCategory || "",
+        hsnCategory: derivedHsn.fullCategory || categoryPayload.category || "",
         hsnKeywords: derivedHsn.keywords || [],
       };
 
@@ -1545,13 +2330,12 @@ function RetailScanScreen({ navigation, route }) {
   const handleAddOrUpdateProduct = async () => {
     if (!tempProduct) return;
      
-    const maxLimit = userPlan === "Expired" ? 0 : userPlan === "Pro" ? -1 : userPlan === "Premium" ? 200 : 10;
-    if (maxLimit !== -1 && items.length >= maxLimit) {
+    const maxLimit = planInventoryLimit;
+    if (maxLimit !== -1) {
       const existing = items.find(i => i.barcode === tempProduct.barcode);
-      if (!existing) {
-        setLimitMessage(userPlan === "Expired" 
-          ? "Your subscription has expired. Please renew your plan in Subscriptions to add items." 
-          : `Your current ${userPlan} plan allows a maximum of ${maxLimit} items in inventory.`);
+      const alreadyInScanned = scannedList.some(i => i.barcode === tempProduct.barcode);
+      if (!existing && !alreadyInScanned && (items.length + getPendingNewItemCount()) >= maxLimit) {
+        setLimitMessage(getInventoryLimitMessage());
         setLimitModalVisible(true);
         return;
       }
@@ -1605,6 +2389,12 @@ function RetailScanScreen({ navigation, route }) {
 
   const handleAddAllItems = async () => {
     if (scannedList.length === 0) return;
+    const maxLimit = planInventoryLimit;
+    if (maxLimit !== -1 && (items.length + getPendingNewItemCount()) > maxLimit) {
+      setLimitMessage(getInventoryLimitMessage());
+      setLimitModalVisible(true);
+      return;
+    }
     setAddingAll(true);
     let newBill = [...bill];
 
@@ -1716,6 +2506,69 @@ function RetailScanScreen({ navigation, route }) {
           total: Number(purchaseTotal),
           createdAt: serverTimestamp()
         });
+
+        // Sync restaurant purchase to purchases and raw_materials so web app shows real groceries
+        if (isRestaurantPurchase || propIsRestaurant) {
+          try {
+            for (const it of newBill) {
+              const itName = it.name || it.itemName || "";
+              const itRate = Number(it.purchasePrice || 0);
+              const itQty = Number(it.qty || 1);
+              const itUnit = it.unitType || "kg";
+              const itCategory = it.categoryName || it.category || "Groceries";
+
+              // 1. Record in purchases
+              await addDoc(collection(db, "users", user.uid, "purchases"), {
+                billNo: purchaseNo,
+                invoiceId: purchaseNo,
+                itemName: itName,
+                category: itCategory,
+                type: "restaurant",
+                qty: itQty,
+                unit: itUnit,
+                rate: itRate,
+                purchasePrice: itRate,
+                totalAmount: Number((itRate * itQty).toFixed(2)),
+                supplierName: supplierName || "Walk-in Supplier",
+                paymentMode: "Cash",
+                purchaseDate: new Date().toISOString().slice(0, 10),
+                date: new Date().toISOString().slice(0, 10),
+                image: it.image || "",
+                createdAt: serverTimestamp()
+              });
+
+              // 2. Record/update in raw_materials
+              const rawRef = collection(db, "users", user.uid, "raw_materials");
+              const existingRawSnap = await getDocs(query(rawRef, where("name", "==", itName)));
+              if (!existingRawSnap.empty) {
+                const rDoc = existingRawSnap.docs[0];
+                const curStock = Number(rDoc.data().stockQuantity || 0);
+                await updateDoc(doc(db, "users", user.uid, "raw_materials", rDoc.id), {
+                  stockQuantity: Number((curStock + itQty).toFixed(2)),
+                  costPerUnit: itRate,
+                  image: it.image || rDoc.data().image || "",
+                  updatedAtMs: Date.now()
+                });
+              } else {
+                await addDoc(rawRef, {
+                  name: itName,
+                  category: itCategory,
+                  unit: itUnit,
+                  costPerUnit: itRate,
+                  stockQuantity: itQty,
+                  minAlertQuantity: 5,
+                  minStockAlert: 5,
+                  image: it.image || "",
+                  supplierName: supplierName || "Walk-in Supplier",
+                  createdAtMs: Date.now(),
+                  updatedAtMs: Date.now()
+                });
+              }
+            }
+          } catch (syncErr) {
+            console.log("Restaurant purchases/raw_materials sync notice:", syncErr);
+          }
+        }
       }
     } catch (err) { console.log("Inventory Bill Sync Error:", err); }
 
@@ -1834,15 +2687,30 @@ function RetailScanScreen({ navigation, route }) {
             <Text style={[styles.shopNameText, { color: darkMode ? "#f8fafc" : "#6366f1" }]}>{shopName}</Text>
           </View>
         </View>
-        <Text style={{ fontSize: 11, color: theme.subText, fontWeight: "600" }}>Plan: {userPlan}</Text>
+        {/* 📸 ARRANGED INVENTORY PRODUCTS PHOTO PREDICT BUTTON */}
+        <TouchableOpacity
+          activeOpacity={0.7}
+          onPress={handleOpenProductPhotoScanOptions}
+          accessibilityLabel="Scan arranged inventory products photo"
+          style={{
+            width: 40,
+            height: 40,
+            backgroundColor: "#10b981",
+            borderRadius: 12,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Icon name="camera-enhance" size={22} color="#fff" />
+        </TouchableOpacity>
       </View>
 
       {/* 📱💻 RESPONSIVE MASTER LAYOUT */}
       <View style={[styles.mainLayout, isLandscape && styles.landscapeMainLayout]}>
           
         {/* 📷 LEFT PANE (CAMERA & SEARCH BAR) */}
-        <View style={[styles.leftSection, isLandscape && styles.landscapeLeftSection]}>
-          <View style={[styles.cameraOuterWrapper, isLandscape && styles.landscapeCameraOuterWrapper, { backgroundColor: theme.background }]}>
+        <View style={[styles.leftSection, isLandscape && styles.landscapeLeftSection, isPosSplit && { flex: 0.44 }]}>
+          <View style={[styles.cameraOuterWrapper, isLandscape && styles.landscapeCameraOuterWrapper, { height: scanCameraHeight, backgroundColor: theme.background }]}>
             <View style={styles.cameraFrameContainer}>
               {device && isCameraActive && hasPermission ? (
                 <Camera
@@ -1854,65 +2722,71 @@ function RetailScanScreen({ navigation, route }) {
                   onError={(error) => console.log("Camera runtime error:", error)}
                 /> 
               ) : (
-                <View style={[StyleSheet.absoluteFill, { backgroundColor: '#000000', justifyContent: 'center', alignItems: 'center' }]}>
-                  <Icon name="camera-off" size={40} color="#64748b" />
-                  <Text style={{ color: '#94a3b8', fontSize: 12, marginTop: 6, fontWeight: '600' }}>Camera Paused</Text>
+                <View style={[StyleSheet.absoluteFill, { backgroundColor: '#000000', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24 }]}>
+                  <Icon name={productScannerLocked ? "lock" : "camera-off"} size={40} color={productScannerLocked ? "#f59e0b" : "#64748b"} />
+                  <Text style={{ color: '#94a3b8', fontSize: 12, marginTop: 6, fontWeight: '600', textAlign: 'center' }}>
+                    {productScannerLocked
+                      ? `Scanner locked on ${normalizedPlan} plan.\nAdd products manually using the + button.`
+                      : "Camera Paused"}
+                  </Text>
                 </View>
               )}
-              <View style={styles.overlay}>
-                <View style={styles.cameraControlRow}>
-                  <TouchableOpacity
-                    focusable={false}
-                    style={styles.actionCircleBtn}
-                    onPress={() => setTorch(prev => prev === "on" ? "off" : "on")}
-                  >
-                    <Icon name={torch === "on" ? "flash" : "flash-off"} size={22} color="#fff" />
-                  </TouchableOpacity>
-                  
-                  <TouchableOpacity
-                    focusable={false}
-                    style={styles.actionCircleBtn}
-                    onPress={() => setCameraPosition(prev => prev === "back" ? "front" : "back")}
-                  >
-                    <Icon name="camera-flip" size={22} color="#fff" />
-                  </TouchableOpacity>
-  <TouchableOpacity
-  focusable={false}
-  activeOpacity={0.8}
-  onPress={() => {
-    setCameraEnabled(prev => {
-      const nextEnabled = !prev;
-      if (!nextEnabled) {
-        setTorch("off");
-      }
-      return nextEnabled;
-    });
-  }}
-  style={styles.actionCircleBtn}
->
-  <Icon
-    name={cameraEnabled ? "pause-circle-outline" : "play-circle-outline"}
-    size={22}
-    color="#fff"
-  />
-</TouchableOpacity>
-                </View>
+              {!productScannerLocked && (
+                <View style={styles.overlay}>
+                  <View style={styles.cameraControlRow}>
+                    <TouchableOpacity
+                      focusable={false}
+                      style={styles.actionCircleBtn}
+                      onPress={() => setTorch(prev => prev === "on" ? "off" : "on")}
+                    >
+                      <Icon name={torch === "on" ? "flash" : "flash-off"} size={22} color="#fff" />
+                    </TouchableOpacity>
+                    
+                    <TouchableOpacity
+                      focusable={false}
+                      style={styles.actionCircleBtn}
+                      onPress={() => setCameraPosition(prev => prev === "back" ? "front" : "back")}
+                    >
+                      <Icon name="camera-flip" size={22} color="#fff" />
+                    </TouchableOpacity>
+    <TouchableOpacity
+    focusable={false}
+    activeOpacity={0.8}
+    onPress={() => {
+      setCameraEnabled(prev => {
+        const nextEnabled = !prev;
+        if (!nextEnabled) {
+          setTorch("off");
+        }
+        return nextEnabled;
+      });
+    }}
+    style={styles.actionCircleBtn}
+  >
+    <Icon
+      name={cameraEnabled ? "pause-circle-outline" : "play-circle-outline"}
+      size={22}
+      color="#fff"
+    />
+  </TouchableOpacity>
+                  </View>
 
-                <View style={styles.scanRow}>
-                  <View style={[styles.salesScanBox, isLandscape && styles.tabletSalesScanBox]}>
-                    <View style={[styles.corner, styles.topLeft]} />
-                    <View style={[styles.corner, styles.topRight]} />
-                    <View style={[styles.corner, styles.bottomLeft]} />
-                    <View style={[styles.corner, styles.bottomRight]} />
-                    <Text style={styles.scanText}>Camera / Gun Scanner Active</Text>
-                    <Text style={{ color: "rgba(255,255,255,0.7)", fontSize: 11, marginTop: 2 }}>Scan using Camera or Bluetooth Scanner</Text>
+                  <View style={styles.scanRow}>
+                    <View style={[styles.salesScanBox, isLandscape && styles.tabletSalesScanBox]}>
+                      <View style={[styles.corner, styles.topLeft]} />
+                      <View style={[styles.corner, styles.topRight]} />
+                      <View style={[styles.corner, styles.bottomLeft]} />
+                      <View style={[styles.corner, styles.bottomRight]} />
+                      <Text style={styles.scanText}>Camera / Gun Scanner Active</Text>
+                      <Text style={{ color: "rgba(255,255,255,0.7)", fontSize: 11, marginTop: 2 }}>Scan using Camera or Bluetooth Scanner</Text>
 
-                    <View style={{ backgroundColor: currentMode === "global" ? "#16a34a" : "#6366f1", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, marginTop: 6 }}>
-                      <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 10 }}>{currentMode.toUpperCase()} MODE</Text>
+                      <View style={{ backgroundColor: currentMode === "global" ? "#16a34a" : "#6366f1", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, marginTop: 6 }}>
+                        <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 10 }}>{currentMode.toUpperCase()} MODE</Text>
+                      </View>
                     </View>
                   </View>
                 </View>
-              </View>
+              )}
             </View>
           </View>
 
@@ -1927,12 +2801,29 @@ function RetailScanScreen({ navigation, route }) {
               style={{ flex: 1, backgroundColor: darkMode ? "#1e293b" : "#f8fafc", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", padding: 10, borderRadius: 12, color: theme.text, height: 44 }}
             />
              
+            {/* 📄 DOCUMENT / PURCHASE BILL SCANNER BUTTON */}
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={handleOpenDocumentScanOptions}
+              style={{
+                width: 44,
+                height: 44,
+                backgroundColor: "#0ea5e9",
+                borderRadius: 12,
+                justifyContent: "center",
+                alignItems: "center",
+                marginLeft: 8,
+              }}
+            >
+              <Icon name="file-document-outline" size={22} color="#fff" />
+            </TouchableOpacity>
+
             <TouchableOpacity
               activeOpacity={0.7}
               onPress={() => {
-                const maxLimit = userPlan === "Pro" ? -1 : userPlan === "Premium" ? 200 : 10;
-                if (maxLimit !== -1 && items.length >= maxLimit) {
-                  setLimitMessage(`Your current ${userPlan} plan allows a maximum of ${maxLimit} items in inventory.`);
+                const maxLimit = planInventoryLimit;
+                if (maxLimit !== -1 && (items.length + getPendingNewItemCount()) >= maxLimit) {
+                  setLimitMessage(getInventoryLimitMessage());
                   setLimitModalVisible(true);
                   return;
                 }
@@ -1941,6 +2832,10 @@ function RetailScanScreen({ navigation, route }) {
                 setPredictName("");
                 setSelectedMainCategory("");
                 setSelectedSubcategory("");
+                isMainCategoryManuallySelectedRef.current = false;
+                isSubcategoryManuallySelectedRef.current = false;
+                setMainCategoryError("");
+                setSubcategoryError("");
                 setPredictBrand("");
                 setPredictSubName("");
                 setPredictImages([]);
@@ -1956,6 +2851,7 @@ function RetailScanScreen({ navigation, route }) {
                 setPredictUnitType("Qty");
                 setPredictSize("");
                 setPredictHsnCode("");
+                setIsHsnManuallyEdited(false);
                 setPredictDescription("");
                 setIsDescriptionManuallyEdited(false);
                 setHsnValidationMessage("");
@@ -2126,6 +3022,10 @@ function RetailScanScreen({ navigation, route }) {
                             setPredictName(item.name || "");
                             setSelectedMainCategory(item.categoryId || "");
                             setSelectedSubcategory(item.subcategoryId || "");
+                            isMainCategoryManuallySelectedRef.current = Boolean(item.categoryId);
+                            isSubcategoryManuallySelectedRef.current = Boolean(item.subcategoryId);
+                            setMainCategoryError("");
+                            setSubcategoryError("");
                             setPredictBrand(item.brand || "");
                             setPredictSubName(item.subName || "");
                             setPredictPurchasePrice(String(item.purchasePrice || ""));
@@ -2137,6 +3037,7 @@ function RetailScanScreen({ navigation, route }) {
                             setSelectedUnitCategory(foundCat ? foundCat.category : "Weight");
                             setPredictSize(item.size || "");
                             setPredictHsnCode(item.hsnCode || "");
+                            setIsHsnManuallyEdited(Boolean(item.hsnCode));
                             setPredictDescription(item.description || "");
                             setIsDescriptionManuallyEdited(Boolean(item.description));
                             setHsnValidationMessage("");
@@ -2148,7 +3049,16 @@ function RetailScanScreen({ navigation, route }) {
                             setTransparentPredictImage(item.image && item.image.includes("bg_removed") ? item.image : "");
                             setIsRemovingBackground(false);
                             setBgRemovalStatus("");
-                            setPredictImages(item.image ? [item.image] : []);
+                            const initialImgs = Array.isArray(item.suggestedImages) && item.suggestedImages.length > 0
+                              ? item.suggestedImages
+                              : (item.image ? [item.image] : []);
+                            setPredictImages(initialImgs);
+                            if (!item.image && (item.name || item.brand)) {
+                              const autoQuery = `${item.brand || ""} ${item.name || ""} ${item.subName || ""}`.trim();
+                              if (autoQuery.length > 2) {
+                                executeWebSearch(autoQuery);
+                              }
+                            }
                             setTimeout(() => {
                             setPredictModalVisible(true);
                             }, 50);
@@ -2230,6 +3140,558 @@ function RetailScanScreen({ navigation, route }) {
 
       </View>
 
+      {/* ⏳ BILL SCANNING LOADER MODAL */}
+      <Modal visible={billScanningLoading} transparent animationType="fade">
+        <View style={{ flex: 1, backgroundColor: "rgba(15, 23, 42, 0.75)", justifyContent: "center", alignItems: "center", padding: 24 }}>
+          <View style={{ backgroundColor: darkMode ? "#1e293b" : "#ffffff", padding: 24, borderRadius: 20, alignItems: "center", width: "85%", maxWidth: 340 }}>
+            <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: "#e0f2fe", justifyContent: "center", alignItems: "center", marginBottom: 16 }}>
+              <Icon name="file-document-edit-outline" size={32} color="#0284c7" />
+            </View>
+            <ActivityIndicator size="large" color="#0284c7" style={{ marginBottom: 12 }} />
+            <Text style={{ fontSize: 16, fontWeight: "800", color: darkMode ? "#ffffff" : "#0f172a", textAlign: "center" }}>
+              Scanning Purchase Bill
+            </Text>
+            <Text style={{ fontSize: 12, color: "#64748b", textAlign: "center", marginTop: 6, lineHeight: 18 }}>
+              {billScanStatusText || "AI is reading products, quantities, rates and supplier details from the bill photo..."}
+            </Text>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📄 EXTRACTED BILL REVIEW & IMPORT MODAL */}
+      <Modal
+        visible={extractedBillModalVisible}
+        transparent={true}
+        animationType="slide"
+        onRequestClose={() => {
+          setExtractedBillModalVisible(false);
+          focusGunScanner();
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.65)", justifyContent: "flex-end" }}>
+          <View
+            style={{
+              backgroundColor: darkMode ? "#1e293b" : "#ffffff",
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              padding: 18,
+              maxHeight: "92%",
+            }}
+          >
+            {/* Header */}
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", flex: 1, marginRight: 8 }}>
+                <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: "#e0f2fe", justifyContent: "center", alignItems: "center", marginRight: 10 }}>
+                  <Icon name="file-document-check-outline" size={22} color="#0284c7" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 17, fontWeight: "800", color: theme.text }}>
+                    Extracted Bill Items ({extractedBillItems.length})
+                  </Text>
+                  <Text style={{ fontSize: 11, color: "#64748b" }}>
+                    Review & edit extracted products before adding
+                  </Text>
+                </View>
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  setExtractedBillModalVisible(false);
+                  focusGunScanner();
+                }}
+                style={{ padding: 6 }}
+              >
+                <Icon name="close" size={22} color={darkMode ? "#94a3b8" : "#64748b"} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Supplier & Invoice No Row */}
+            <View style={{ flexDirection: "row", gap: 8, marginBottom: 12 }}>
+              <View style={{ flex: 1.5, backgroundColor: darkMode ? "#0f172a" : "#f8fafc", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}>
+                <Text style={{ fontSize: 10, fontWeight: "700", color: "#64748b" }}>SUPPLIER / VENDOR</Text>
+                <TextInput
+                  value={extractedBillSupplier}
+                  onChangeText={setExtractedBillSupplier}
+                  placeholder="e.g. Sri Murugan Traders"
+                  placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                  style={{ fontSize: 13, fontWeight: "700", color: theme.text, padding: 0, marginTop: 2 }}
+                />
+              </View>
+              {extractedBillInvoiceNo ? (
+                <View style={{ flex: 1, backgroundColor: darkMode ? "#0f172a" : "#f8fafc", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <Text style={{ fontSize: 10, fontWeight: "700", color: "#64748b" }}>BILL / INV NO</Text>
+                  <TextInput
+                    value={extractedBillInvoiceNo}
+                    onChangeText={setExtractedBillInvoiceNo}
+                    placeholder="Invoice No"
+                    placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                    style={{ fontSize: 13, fontWeight: "700", color: theme.text, padding: 0, marginTop: 2 }}
+                  />
+                </View>
+              ) : null}
+            </View>
+
+            {/* Items List */}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: height * 0.52 }}
+            >
+              {extractedBillItems.length === 0 ? (
+                <View style={{ padding: 30, alignItems: "center" }}>
+                  <Icon name="package-variant-closed-remove" size={40} color="#94a3b8" />
+                  <Text style={{ color: "#64748b", marginTop: 8, fontWeight: "600" }}>No items in list</Text>
+                </View>
+              ) : (
+                extractedBillItems.map((item, index) => {
+                  const lineTotal = (Number(item.purchasePrice || 0) * Number(item.qty || 1)).toFixed(2);
+                  return (
+                    <View
+                      key={item.id || item.barcode || index}
+                      style={{
+                        backgroundColor: darkMode ? "#0f172a" : "#f8fafc",
+                        borderWidth: 1,
+                        borderColor: darkMode ? "#334155" : "#e2e8f0",
+                        borderRadius: 12,
+                        padding: 10,
+                        marginBottom: 8,
+                      }}
+                    >
+                      {/* Item Name Row + Delete */}
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                        <TextInput
+                          value={item.name}
+                          onChangeText={(val) => updateExtractedItem(index, "name", val)}
+                          placeholder="Item Name"
+                          placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                          style={{
+                            flex: 1,
+                            fontSize: 13,
+                            fontWeight: "700",
+                            color: theme.text,
+                            padding: 0,
+                            marginRight: 6,
+                          }}
+                        />
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => deleteExtractedItem(index)}
+                          style={{ padding: 4 }}
+                        >
+                          <Icon name="trash-can-outline" size={18} color="#ef4444" />
+                        </TouchableOpacity>
+                      </View>
+
+                      {/* Fields Row: Qty, Pur Price, Sales Price, Total */}
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        {/* Qty */}
+                        <View style={{ flex: 1.1, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>QTY ({item.unitType || "pcs"})</Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
+                            <TouchableOpacity
+                              onPress={() => updateExtractedItem(index, "qty", Math.max(1, Number(item.qty || 1) - 1))}
+                              style={{ width: 20, height: 20, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>-</Text>
+                            </TouchableOpacity>
+                            <TextInput
+                              keyboardType="numeric"
+                              value={String(item.qty || 1)}
+                              onChangeText={(val) => updateExtractedItem(index, "qty", val === "" ? "" : Number(val))}
+                              style={{ fontSize: 13, fontWeight: "800", color: theme.text, padding: 0, textAlign: "center", minWidth: 26 }}
+                            />
+                            <TouchableOpacity
+                              onPress={() => updateExtractedItem(index, "qty", Number(item.qty || 0) + 1)}
+                              style={{ width: 20, height: 20, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>+</Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+
+                        {/* Purchase Price */}
+                        <View style={{ flex: 1.1, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>PUR. PRICE (₹)</Text>
+                          <TextInput
+                            keyboardType="decimal-pad"
+                            value={String(item.purchasePrice ?? "")}
+                            onChangeText={(val) => updateExtractedItem(index, "purchasePrice", val)}
+                            placeholder="0"
+                            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                            style={{ fontSize: 13, fontWeight: "800", color: "#16a34a", padding: 0, marginTop: 2 }}
+                          />
+                        </View>
+
+                        {/* Sales Price */}
+                        <View style={{ flex: 1.1, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>SALE / MRP (₹)</Text>
+                          <TextInput
+                            keyboardType="decimal-pad"
+                            value={String(item.salesPrice ?? "")}
+                            onChangeText={(val) => updateExtractedItem(index, "salesPrice", val)}
+                            placeholder="0"
+                            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                            style={{ fontSize: 13, fontWeight: "800", color: theme.text, padding: 0, marginTop: 2 }}
+                          />
+                        </View>
+
+                        {/* Total Line Amount */}
+                        <View style={{ flex: 0.9, alignItems: "flex-end", justifyContent: "center" }}>
+                          <Text style={{ fontSize: 9, color: "#64748b", fontWeight: "600" }}>TOTAL</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "800", color: theme.text, marginTop: 2 }}>
+                            ₹{lineTotal}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            {/* Bottom Summary & Actions */}
+            <View style={{ borderTopWidth: 1, borderTopColor: darkMode ? "#334155" : "#e2e8f0", paddingTop: 10, marginTop: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <Text style={{ fontSize: 13, color: "#64748b", fontWeight: "600" }}>
+                  Estimated Total ({extractedBillItems.reduce((acc, c) => acc + (Number(c.qty) || 1), 0)} items):
+                </Text>
+                <Text style={{ fontSize: 17, fontWeight: "900", color: "#16a34a" }}>
+                  ₹{extractedBillItems.reduce((sum, it) => sum + (Number(it.purchasePrice || 0) * (Number(it.qty) || 1)), 0).toFixed(2)}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => {
+                    setExtractedBillModalVisible(false);
+                    focusGunScanner();
+                  }}
+                  style={{
+                    flex: 1,
+                    backgroundColor: darkMode ? "#334155" : "#f1f5f9",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: darkMode ? "#cbd5e1" : "#475569", fontWeight: "700", fontSize: 13 }}>
+                    Cancel
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  disabled={extractedBillItems.length === 0}
+                  onPress={handleConfirmExtractedBill}
+                  style={{
+                    flex: 2,
+                    backgroundColor: extractedBillItems.length === 0 ? "#94a3b8" : "#16a34a",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                    flexDirection: "row",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Icon name="check-circle" size={18} color="#fff" style={{ marginRight: 6 }} />
+                  <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 14 }}>
+                    Add {extractedBillItems.length} Items to Purchase
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📸 PRODUCT PHOTO SCANNING LOADER MODAL */}
+      <Modal visible={photoProductScanningLoading} transparent animationType="fade">
+        <View style={{ flex: 1, backgroundColor: "rgba(15, 23, 42, 0.75)", justifyContent: "center", alignItems: "center", padding: 24 }}>
+          <View style={{ backgroundColor: darkMode ? "#1e293b" : "#ffffff", padding: 24, borderRadius: 20, alignItems: "center", width: "85%", maxWidth: 340 }}>
+            <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: "#d1fae5", justifyContent: "center", alignItems: "center", marginBottom: 16 }}>
+              <Icon name="camera-enhance" size={32} color="#059669" />
+            </View>
+            <ActivityIndicator size="large" color="#059669" style={{ marginBottom: 12 }} />
+            <Text style={{ fontSize: 16, fontWeight: "800", color: darkMode ? "#ffffff" : "#0f172a", textAlign: "center" }}>
+              Identifying Inventory Products
+            </Text>
+            <Text style={{ fontSize: 12, color: "#64748b", textAlign: "center", marginTop: 6, lineHeight: 18 }}>
+              {photoProductScanStatusText || "Matching products in your photo with your stored inventory details..."}
+            </Text>
+          </View>
+        </View>
+      </Modal>
+
+      {/* 📦 PREDICTED INVENTORY PRODUCTS REVIEW & ADD MODAL */}
+      <Modal
+        visible={photoPredictedModalVisible}
+        transparent={true}
+        animationType="slide"
+        onRequestClose={() => {
+          setPhotoPredictedModalVisible(false);
+          focusGunScanner();
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.65)", justifyContent: "flex-end" }}>
+          <View
+            style={{
+              backgroundColor: darkMode ? "#1e293b" : "#ffffff",
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              padding: 18,
+              maxHeight: "92%",
+            }}
+          >
+            {/* Header */}
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", flex: 1, marginRight: 8 }}>
+                <View style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: "#d1fae5", justifyContent: "center", alignItems: "center", marginRight: 10 }}>
+                  <Icon name="package-variant" size={22} color="#059669" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 17, fontWeight: "800", color: theme.text }}>
+                    Predicted Products ({photoPredictedItems.length})
+                  </Text>
+                  <Text style={{ fontSize: 11, color: "#64748b" }}>
+                    Details loaded from inventory • Set qty &amp; supplier name
+                  </Text>
+                </View>
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  setPhotoPredictedModalVisible(false);
+                  focusGunScanner();
+                }}
+                style={{ padding: 6 }}
+              >
+                <Icon name="close" size={22} color={darkMode ? "#94a3b8" : "#64748b"} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Supplier Name Input */}
+            <View style={{ backgroundColor: darkMode ? "#0f172a" : "#f8fafc", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 10 }}>
+              <Text style={{ fontSize: 10, fontWeight: "700", color: "#64748b" }}>SUPPLIER / VENDOR NAME</Text>
+              <TextInput
+                value={photoPredictedSupplier}
+                onChangeText={setPhotoPredictedSupplier}
+                placeholder="e.g. Sri Murugan Traders (or Walk-in Supplier)"
+                placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                style={{ fontSize: 13, fontWeight: "700", color: theme.text, padding: 0, marginTop: 2 }}
+              />
+            </View>
+
+            {photoUnmatchedCount > 0 && (
+              <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: darkMode ? "#451a03" : "#fef3c7", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 10 }}>
+                <Icon name="information-outline" size={16} color="#d97706" style={{ marginRight: 6 }} />
+                <Text style={{ flex: 1, fontSize: 11, color: darkMode ? "#fde68a" : "#92400e", fontWeight: "600" }}>
+                  {photoUnmatchedCount} item(s) in the photo did not match your stored inventory. Add new items manually with +.
+                </Text>
+              </View>
+            )}
+
+            {/* Predicted Items List */}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: height * 0.5 }}
+            >
+              {photoPredictedItems.length === 0 ? (
+                <View style={{ padding: 30, alignItems: "center" }}>
+                  <Icon name="package-variant-closed-remove" size={40} color="#94a3b8" />
+                  <Text style={{ color: "#64748b", marginTop: 8, fontWeight: "600" }}>No predicted items in list</Text>
+                </View>
+              ) : (
+                photoPredictedItems.map((item, index) => {
+                  const lineTotal = (Number(item.purchasePrice || 0) * (Number(item.qty) || 1)).toFixed(2);
+                  return (
+                    <View
+                      key={item.id || item.barcode || index}
+                      style={{
+                        backgroundColor: darkMode ? "#0f172a" : "#f8fafc",
+                        borderWidth: 1,
+                        borderColor: darkMode ? "#334155" : "#e2e8f0",
+                        borderRadius: 12,
+                        padding: 10,
+                        marginBottom: 8,
+                      }}
+                    >
+                      {/* Top Row: Thumbnail, Stored Name/Brand/Size, Delete */}
+                      <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 8 }}>
+                        {item.image ? (
+                          <Image
+                            source={{ uri: item.image }}
+                            style={{ width: 42, height: 42, borderRadius: 8, marginRight: 10, backgroundColor: "#fff" }}
+                            resizeMode="contain"
+                          />
+                        ) : (
+                          <View style={{ width: 42, height: 42, borderRadius: 8, backgroundColor: darkMode ? "#1e293b" : "#e2e8f0", justifyContent: "center", alignItems: "center", marginRight: 10 }}>
+                            <Icon name="tag-outline" size={20} color="#059669" />
+                          </View>
+                        )}
+
+                        <View style={{ flex: 1, marginRight: 6 }}>
+                          <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "800", color: theme.text }}>
+                            {item.name}
+                          </Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2 }}>
+                            {item.brand ? (
+                              <Text style={{ fontSize: 11, fontWeight: "700", color: "#6366f1" }}>{item.brand}</Text>
+                            ) : null}
+                            {(item.size || item.subName) ? (
+                              <Text style={{ fontSize: 11, color: "#64748b" }}>• {item.size || item.subName}</Text>
+                            ) : null}
+                            <Text style={{ fontSize: 10, color: "#64748b" }}>
+                              • Stock: {item.currentStock ?? 0}
+                            </Text>
+                          </View>
+                        </View>
+
+                        <TouchableOpacity
+                          activeOpacity={0.7}
+                          onPress={() => deletePhotoPredictedItem(index)}
+                          style={{ padding: 4 }}
+                        >
+                          <Icon name="trash-can-outline" size={18} color="#ef4444" />
+                        </TouchableOpacity>
+                      </View>
+
+                      {/* Fields Row: Qty, Pur Price, Sales Price, Total */}
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        {/* Qty */}
+                        <View style={{ flex: 1.15, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>QTY ({item.unitType || "pcs"})</Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
+                            <TouchableOpacity
+                              onPress={() => updatePhotoPredictedItem(index, "qty", Math.max(1, Number(item.qty || 1) - 1))}
+                              style={{ width: 20, height: 20, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>-</Text>
+                            </TouchableOpacity>
+                            <TextInput
+                              keyboardType="numeric"
+                              value={item.qty === "" ? "" : String(item.qty ?? 1)}
+                              onChangeText={(val) => {
+                                if (val === "") {
+                                  updatePhotoPredictedItem(index, "qty", "");
+                                } else {
+                                  const parsed = parseInt(val.replace(/[^0-9]/g, ""), 10);
+                                  updatePhotoPredictedItem(index, "qty", isNaN(parsed) ? "" : parsed);
+                                }
+                              }}
+                              onBlur={() => {
+                                if (!item.qty || Number(item.qty) < 1) {
+                                  updatePhotoPredictedItem(index, "qty", 1);
+                                }
+                              }}
+                              style={{ fontSize: 13, fontWeight: "800", color: theme.text, padding: 0, textAlign: "center", minWidth: 26 }}
+                            />
+                            <TouchableOpacity
+                              onPress={() => updatePhotoPredictedItem(index, "qty", Number(item.qty || 0) + 1)}
+                              style={{ width: 20, height: 20, borderRadius: 4, backgroundColor: "#6366f1", justifyContent: "center", alignItems: "center" }}
+                            >
+                              <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13, lineHeight: 15 }}>+</Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+
+                        {/* Purchase Price */}
+                        <View style={{ flex: 1.05, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>PUR. PRICE (₹)</Text>
+                          <TextInput
+                            keyboardType="decimal-pad"
+                            value={String(item.purchasePrice ?? "")}
+                            onChangeText={(val) => updatePhotoPredictedItem(index, "purchasePrice", val)}
+                            placeholder="0"
+                            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                            style={{ fontSize: 13, fontWeight: "800", color: "#16a34a", padding: 0, marginTop: 2 }}
+                          />
+                        </View>
+
+                        {/* Sales Price */}
+                        <View style={{ flex: 1.05, backgroundColor: darkMode ? "#1e293b" : "#ffffff", borderWidth: 1, borderColor: darkMode ? "#334155" : "#cbd5e1", borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4 }}>
+                          <Text style={{ fontSize: 9, fontWeight: "700", color: "#64748b" }}>SALE PRICE (₹)</Text>
+                          <TextInput
+                            keyboardType="decimal-pad"
+                            value={String(item.salesPrice ?? "")}
+                            onChangeText={(val) => updatePhotoPredictedItem(index, "salesPrice", val)}
+                            placeholder="0"
+                            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                            style={{ fontSize: 13, fontWeight: "800", color: theme.text, padding: 0, marginTop: 2 }}
+                          />
+                        </View>
+
+                        {/* Total Line Amount */}
+                        <View style={{ flex: 0.9, alignItems: "flex-end", justifyContent: "center" }}>
+                          <Text style={{ fontSize: 9, color: "#64748b", fontWeight: "600" }}>TOTAL</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "800", color: theme.text, marginTop: 2 }}>
+                            ₹{lineTotal}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            {/* Bottom Summary & Actions */}
+            <View style={{ borderTopWidth: 1, borderTopColor: darkMode ? "#334155" : "#e2e8f0", paddingTop: 10, marginTop: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <Text style={{ fontSize: 13, color: "#64748b", fontWeight: "600" }}>
+                  Estimated Total ({photoPredictedItems.reduce((acc, c) => acc + (Number(c.qty) || 1), 0)} items):
+                </Text>
+                <Text style={{ fontSize: 17, fontWeight: "900", color: "#16a34a" }}>
+                  ₹{photoPredictedItems.reduce((sum, it) => sum + (Number(it.purchasePrice || 0) * (Number(it.qty) || 1)), 0).toFixed(2)}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => {
+                    setPhotoPredictedModalVisible(false);
+                    focusGunScanner();
+                  }}
+                  style={{
+                    flex: 1,
+                    backgroundColor: darkMode ? "#334155" : "#f1f5f9",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: darkMode ? "#cbd5e1" : "#475569", fontWeight: "700", fontSize: 13 }}>
+                    Cancel
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  disabled={photoPredictedItems.length === 0}
+                  onPress={handleConfirmPhotoPredictedItems}
+                  style={{
+                    flex: 2,
+                    backgroundColor: photoPredictedItems.length === 0 ? "#94a3b8" : "#10b981",
+                    paddingVertical: 12,
+                    borderRadius: 12,
+                    alignItems: "center",
+                    flexDirection: "row",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Icon name="check-circle" size={18} color="#fff" style={{ marginRight: 6 }} />
+                  <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 14 }}>
+                    Add {photoPredictedItems.length} Items to Purchase
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       {/* 🌟 PROFESSIONAL LIMIT REACHED UI MODAL */}
       <Modal visible={limitModalVisible} transparent animationType="fade" onRequestClose={() => setLimitModalVisible(false)}>
         <View style={limitModalStyles.backdrop}>
@@ -2280,7 +3742,9 @@ function RetailScanScreen({ navigation, route }) {
               <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                   <View>
-                    <Text style={{ fontSize: 18, fontWeight: "800", color: theme.text }}>📦 Product Predicted</Text>
+                    <Text style={{ fontSize: 18, fontWeight: "800", color: theme.text }}>
+                      {isRestaurantPurchase ? "🥘 Restaurant Grocery / Stock Purchase" : "📦 Product Predicted"}
+                    </Text>
                     <Text style={{ fontSize: 12, color: "#64748b" }}>Barcode: {predictBarcode}</Text>
                   </View>
                   <TouchableOpacity activeOpacity={0.7} onPress={() => { setPredictModalVisible(false); focusGunScanner(); }} style={{ padding: 4 }}>
@@ -2292,19 +3756,19 @@ function RetailScanScreen({ navigation, route }) {
                 <View style={[stepperStyles.container, { backgroundColor: darkMode ? "#0f172a" : "#f8fafc", borderColor: darkMode ? "#334155" : "#e2e8f0" }]}>
                   <View style={stepperStyles.stepsRow}>
                     <StepItem 
-                      label="Product Name" 
+                      label={isRestaurantPurchase ? "Item Name" : "Product Name"} 
                       stepNumber={1} 
                       isCompleted={Boolean(predictName && predictName.trim().length > 0)} 
                     />
                     <StepItem 
-                      label="Brand Name" 
+                      label={isRestaurantPurchase ? "Category" : "Brand Name"} 
                       stepNumber={2} 
-                      isCompleted={Boolean(predictBrand && predictBrand.trim().length > 0)} 
+                      isCompleted={isRestaurantPurchase ? Boolean(selectedMainCategory || selectedSubcategory) : Boolean(predictBrand && predictBrand.trim().length > 0)} 
                     />
                     <StepItem 
                       label="Pricing" 
                       stepNumber={3} 
-                      isCompleted={Boolean(predictPurchasePrice && Number(predictPurchasePrice) > 0 && predictSalesPrice && Number(predictSalesPrice) > 0)} 
+                      isCompleted={isRestaurantPurchase ? Boolean(predictPurchasePrice && Number(predictPurchasePrice) > 0) : Boolean(predictPurchasePrice && Number(predictPurchasePrice) > 0 && predictSalesPrice && Number(predictSalesPrice) > 0)} 
                     />
                     <StepItem 
                       label="Image" 
@@ -2334,6 +3798,7 @@ function RetailScanScreen({ navigation, route }) {
       setMainCategoryOpen(current => !current);
       setSubcategoryOpen(false);
       setMainCategorySearch("");
+      setMainCategoryError("");
       Keyboard.dismiss();
     }}
     style={{ minHeight: 50, paddingHorizontal: 14, borderRadius: 12, borderWidth: 1, borderColor: mainCategoryOpen ? "#16a34a" : "#d1d5db", backgroundColor: "#ffffff", flexDirection: "row", alignItems: "center", justifyContent: "space-between", shadowColor: "#0f172a", shadowOpacity: 0.05, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 2 }}
@@ -2347,7 +3812,7 @@ function RetailScanScreen({ navigation, route }) {
     <View style={{ marginTop: 8, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: "#e5e7eb", backgroundColor: "#ffffff", shadowColor: "#0f172a", shadowOpacity: 0.1, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 5 }}>
       <View style={{ minHeight: 44, paddingHorizontal: 10, borderRadius: 10, backgroundColor: "#f3f4f6", flexDirection: "row", alignItems: "center" }}>
         <Icon name="magnify" size={20} color="#64748b" />
-        <TextInput value={mainCategorySearch} onChangeText={setMainCategorySearch} placeholder="Search categories" placeholderTextColor="#9ca3af" returnKeyType="search" style={{ flex: 1, paddingVertical: 8, paddingHorizontal: 8, color: "#111827", fontSize: 14 }} />
+        <TextInput value={mainCategorySearch} onChangeText={setMainCategorySearch} placeholder="Search or add a category" placeholderTextColor="#9ca3af" returnKeyType="search" style={{ flex: 1, paddingVertical: 8, paddingHorizontal: 8, color: "#111827", fontSize: 14 }} />
       </View>
       {mainCategoriesLoading ? <ActivityIndicator color="#16a34a" style={{ padding: 16 }} /> : (
         <ScrollView style={{ maxHeight: Math.min(height * 0.3, 230), marginTop: 6 }} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
@@ -2356,6 +3821,8 @@ function RetailScanScreen({ navigation, route }) {
             const isSelected = category.id === selectedMainCategory;
             return (
               <TouchableOpacity key={category.id} activeOpacity={0.7} onPress={() => {
+                isMainCategoryManuallySelectedRef.current = true;
+                isSubcategoryManuallySelectedRef.current = false;
                 setSelectedMainCategory(category.id);
                 setSelectedSubcategory("");
                 setSubcategorySearch("");
@@ -2368,9 +3835,18 @@ function RetailScanScreen({ navigation, route }) {
               </TouchableOpacity>
             );
           })}
-          {!mainCategories.length && <Text style={{ padding: 12, color: "#6b7280", fontSize: 13 }}>No main categories found.</Text>}
+          {!mainCategories.length && <Text style={{ padding: 12, color: "#6b7280", fontSize: 13 }}>No main categories found. Type above to add one.</Text>}
+          {!!mainCategorySearch.trim() && !mainCategories.some(category => normalizeCatName(category.name || category.categoryName) === normalizeCatName(mainCategorySearch)) && (
+            <TouchableOpacity activeOpacity={0.7} disabled={savingMainCategory} onPress={addMainCategoryFromSearch} style={{ minHeight: 48, marginTop: 5, paddingHorizontal: 10, borderRadius: 9, backgroundColor: "#ecfdf3", flexDirection: "row", alignItems: "center" }}>
+              {savingMainCategory ? <ActivityIndicator size="small" color="#16a34a" /> : <Icon name="plus-circle-outline" size={20} color="#16a34a" />}
+              <Text numberOfLines={2} style={{ flex: 1, marginLeft: 8, color: "#15803d", fontSize: 14, fontWeight: "700" }}>
+                {savingMainCategory ? "Adding category…" : "Add \"" + mainCategorySearch.trim() + "\""}
+              </Text>
+            </TouchableOpacity>
+          )}
         </ScrollView>
       )}
+      {!!mainCategoryError && <Text style={{ marginTop: 7, paddingHorizontal: 4, color: "#dc2626", fontSize: 12 }}>{mainCategoryError}</Text>}
     </View>
   )}
 </View>
@@ -2413,6 +3889,7 @@ function RetailScanScreen({ navigation, route }) {
             const isSelected = subcategory.id === selectedSubcategory;
             return (
               <TouchableOpacity key={subcategory.id} activeOpacity={0.7} onPress={() => {
+                isSubcategoryManuallySelectedRef.current = true;
                 setSelectedSubcategory(subcategory.id);
                 setSubcategorySearch("");
                 setSubcategoryOpen(false);
@@ -2653,7 +4130,9 @@ function RetailScanScreen({ navigation, route }) {
 
                   <View style={{ flex: 1 }}>
                     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Product Name *</Text>
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>
+                        {isRestaurantPurchase ? "Item / Grocery Name *" : "Product Name *"}
+                      </Text>
                       <TouchableOpacity 
                         activeOpacity={0.7} 
                         onPress={handleOpenWebSearchModal} 
@@ -2667,9 +4146,9 @@ function RetailScanScreen({ navigation, route }) {
                       value={predictName}
                       onChangeText={(val) => {
                         setPredictName(val);
-                        if (val.trim()) setMissingFields(prev => prev.filter(f => f !== "Product Name"));
+                        if (val.trim()) setMissingFields(prev => prev.filter(f => f !== "Product Name" && f !== "Item Name"));
                       }}
-                      placeholder="e.g. 3 Roses or Fivestar"
+                      placeholder={isRestaurantPurchase ? "e.g. Chicken, Milk, Cooking Oil, Tomatoes" : "e.g. 3 Roses or Fivestar"}
                       placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
                       style={[styles.input, { marginTop: 6, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
                     />
@@ -2710,35 +4189,37 @@ function RetailScanScreen({ navigation, route }) {
                   </View>
                 )}
 
-                <View style={{ flexDirection: "row", marginTop: 4 }}>
-                  <View style={{ flex: 1, marginRight: 6 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Brand Name</Text>
-                    <TextInput
-                      value={predictBrand}
-                      onChangeText={(val) => {
-                        setPredictBrand(val);
-                        if (val.trim()) setMissingFields(prev => prev.filter(f => f !== "Brand Name"));
-                      }}
-                      placeholder="e.g. Cadbury / Nestle"
-                      placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
-                      style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
-                    />
+                {!isRestaurantPurchase && (
+                  <View style={{ flexDirection: "row", marginTop: 4 }}>
+                    <View style={{ flex: 1, marginRight: 6 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Brand Name</Text>
+                      <TextInput
+                        value={predictBrand}
+                        onChangeText={(val) => {
+                          setPredictBrand(val);
+                          if (val.trim()) setMissingFields(prev => prev.filter(f => f !== "Brand Name"));
+                        }}
+                        placeholder="e.g. Cadbury / Nestle"
+                        placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                        style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
+                      />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 6 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Sub Name / Variant</Text>
+                      <TextInput
+                        value={predictSubName}
+                        onChangeText={setPredictSubName}
+                        placeholder="e.g. Chocolate / 250g"
+                        placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                        style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
+                      />
+                    </View>
                   </View>
-                  <View style={{ flex: 1, marginLeft: 6 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Sub Name / Variant</Text>
-                    <TextInput
-                      value={predictSubName}
-                      onChangeText={setPredictSubName}
-                      placeholder="e.g. Chocolate / 250g"
-                      placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
-                      style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
-                    />
-                  </View>
-                </View>
+                )}
 
-                <View style={{ flexDirection: "row", marginTop: 8 }}>
-                  <View style={{ flex: 1, marginRight: 6 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Purchase Price (₹)</Text>
+                {isRestaurantPurchase ? (
+                  <View style={{ marginTop: 8 }}>
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Purchase Price / Cost per Unit (₹) *</Text>
                     <TextInput
                       keyboardType="numeric"
                       value={predictPurchasePrice}
@@ -2750,22 +4231,47 @@ function RetailScanScreen({ navigation, route }) {
                       placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
                       style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
                     />
+                    {Boolean(predictPurchasePrice && Number(predictPurchasePrice) > 0) && (
+                      <View style={{ marginTop: 6, padding: 8, borderRadius: 8, backgroundColor: darkMode ? "#064e3b" : "#ecfdf3", flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                        <Text style={{ fontSize: 12, fontWeight: "600", color: "#16a34a" }}>Total Purchase Cost:</Text>
+                        <Text style={{ fontSize: 14, fontWeight: "800", color: "#15803d" }}>
+                          ₹{(Number(predictQty || 1) * Number(predictPurchasePrice || 0)).toFixed(2)}
+                        </Text>
+                      </View>
+                    )}
                   </View>
-                  <View style={{ flex: 1, marginLeft: 6 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Sales Price (₹)</Text>
-                    <TextInput
-                      keyboardType="numeric"
-                      value={predictSalesPrice}
-                      onChangeText={(val) => {
-                        setPredictSalesPrice(val);
-                        if (val && Number(val) > 0) setMissingFields(prev => prev.filter(f => f !== "Sales Price"));
-                      }}
-                      placeholder="0"
-                      placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
-                      style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
-                    />
+                ) : (
+                  <View style={{ flexDirection: "row", marginTop: 8 }}>
+                    <View style={{ flex: 1, marginRight: 6 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Purchase Price (₹)</Text>
+                      <TextInput
+                        keyboardType="numeric"
+                        value={predictPurchasePrice}
+                        onChangeText={(val) => {
+                          setPredictPurchasePrice(val);
+                          if (val && Number(val) > 0) setMissingFields(prev => prev.filter(f => f !== "Purchase Price"));
+                        }}
+                        placeholder="0"
+                        placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                        style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
+                      />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 6 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Sales Price (₹)</Text>
+                      <TextInput
+                        keyboardType="numeric"
+                        value={predictSalesPrice}
+                        onChangeText={(val) => {
+                          setPredictSalesPrice(val);
+                          if (val && Number(val) > 0) setMissingFields(prev => prev.filter(f => f !== "Sales Price"));
+                        }}
+                        placeholder="0"
+                        placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+                        style={[styles.input, { marginTop: 4, textAlign: "left", backgroundColor: darkMode ? "#0f172a" : "#f8fafc", color: theme.text, borderColor: darkMode ? "#334155" : "#cbd5e1" }]}
+                      />
+                    </View>
                   </View>
-                </View>
+                )}
 
     <View style={{ marginTop: 10 }}>
       <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b", marginBottom: 4 }}>Quantity</Text>
@@ -2803,131 +4309,135 @@ function RetailScanScreen({ navigation, route }) {
       </View>
     </View>
 
-    {/* 🏷️ HSN CODE SECTION */}
-    <View style={{ marginTop: 12 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
-          <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>HSN Code</Text>
-          <Text style={{ fontSize: 11, color: "#94a3b8", marginLeft: 6 }}>(GST Classification)</Text>
-        </View>
-        {hsnLookupLoading && (
+    {/* 🏷️ HSN CODE SECTION (Retail Only) */}
+    {!isRestaurantPurchase && (
+      <View style={{ marginTop: 12 }}>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <ActivityIndicator size="small" color="#6366f1" style={{ marginRight: 4 }} />
-            <Text style={{ fontSize: 11, color: "#6366f1", fontWeight: "600" }}>Resolving HSN…</Text>
+            <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>HSN Code</Text>
+            <Text style={{ fontSize: 11, color: "#94a3b8", marginLeft: 6 }}>(GST Classification)</Text>
           </View>
-        )}
-      </View>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: hsnValidationMessage ? "#ef4444" : darkMode ? "#334155" : "#cbd5e1",
-          backgroundColor: darkMode ? "#0f172a" : "#f8fafc",
-          paddingHorizontal: 10,
-          minHeight: 46,
-        }}
-      >
-        <Icon name="barcode-scan" size={20} color="#6366f1" style={{ marginRight: 8 }} />
-        <TextInput
-          value={predictHsnCode}
-          onChangeText={handleHsnTextChange}
-          placeholder="Enter or search HSN code"
-          placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
-          keyboardType="number-pad"
-          maxLength={8}
-          style={{
-            flex: 1,
-            fontSize: 14,
-            fontWeight: "700",
-            color: theme.text,
-            paddingVertical: 6,
-          }}
-        />
-
-        {predictHsnCode.length > 0 && (
-          <TouchableOpacity
-            activeOpacity={0.7}
-            onPress={handleClearHsn}
-            style={{ padding: 4, marginRight: 4 }}
-          >
-            <Icon name="close-circle" size={18} color="#94a3b8" />
-          </TouchableOpacity>
-        )}
-
-        <TouchableOpacity
-          activeOpacity={0.7}
-          onPress={() => handleOpenHsnSearch()}
-          style={{
-            backgroundColor: "#6366f1",
-            borderRadius: 8,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            flexDirection: "row",
-            alignItems: "center",
-          }}
-        >
-          <Icon name="magnify" size={16} color="#ffffff" style={{ marginRight: 4 }} />
-          <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>Search</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Validation warning */}
-      {!!hsnValidationMessage && (
-        <View style={{ flexDirection: "row", alignItems: "center", marginTop: 4, paddingHorizontal: 2 }}>
-          <Icon name="alert-circle-outline" size={14} color="#ef4444" style={{ marginRight: 4 }} />
-          <Text style={{ color: "#ef4444", fontSize: 11, fontWeight: "600" }}>{hsnValidationMessage}</Text>
+          {hsnLookupLoading && (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <ActivityIndicator size="small" color="#6366f1" style={{ marginRight: 4 }} />
+              <Text style={{ fontSize: 11, color: "#6366f1", fontWeight: "600" }}>Resolving HSN…</Text>
+            </View>
+          )}
         </View>
-      )}
 
-      {/* Contextual Suggestion Banner */}
-      {hsnSuggestedItem && !predictHsnCode && (
         <View
           style={{
-            marginTop: 8,
-            padding: 10,
-            borderRadius: 10,
-            backgroundColor: darkMode ? "#1e293b" : "#eef2ff",
-            borderWidth: 1,
-            borderColor: darkMode ? "#3730a3" : "#c7d2fe",
             flexDirection: "row",
             alignItems: "center",
-            justifyContent: "space-between",
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: hsnValidationMessage ? "#ef4444" : darkMode ? "#334155" : "#cbd5e1",
+            backgroundColor: darkMode ? "#0f172a" : "#f8fafc",
+            paddingHorizontal: 10,
+            minHeight: 46,
           }}
         >
-          <View style={{ flex: 1, marginRight: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Icon name="lightbulb-on-outline" size={14} color="#6366f1" style={{ marginRight: 4 }} />
-              <Text style={{ fontSize: 11, fontWeight: "800", color: "#4f46e5" }}>
-                Suggested: HSN {hsnSuggestedItem.hsnCode} ({hsnSuggestedItem.gstRate || "5%"})
-              </Text>
-            </View>
-            <Text numberOfLines={1} style={{ fontSize: 11, color: theme.text, marginTop: 2 }}>
-              {hsnSuggestedItem.description}
-            </Text>
-          </View>
+          <Icon name="barcode-scan" size={20} color="#6366f1" style={{ marginRight: 8 }} />
+          <TextInput
+            value={predictHsnCode}
+            onChangeText={handleHsnTextChange}
+            placeholder="Enter or search HSN code"
+            placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
+            keyboardType="number-pad"
+            maxLength={8}
+            style={{
+              flex: 1,
+              fontSize: 14,
+              fontWeight: "700",
+              color: theme.text,
+              paddingVertical: 6,
+            }}
+          />
+
+          {predictHsnCode.length > 0 && (
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={handleClearHsn}
+              style={{ padding: 4, marginRight: 4 }}
+            >
+              <Icon name="close-circle" size={18} color="#94a3b8" />
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity
             activeOpacity={0.7}
-            onPress={() => applySuggestedHsn(hsnSuggestedItem)}
+            onPress={() => handleOpenHsnSearch()}
             style={{
-              backgroundColor: "#4f46e5",
+              backgroundColor: "#6366f1",
+              borderRadius: 8,
               paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 6,
+              paddingVertical: 6,
+              flexDirection: "row",
+              alignItems: "center",
             }}
           >
-            <Text style={{ color: "#fff", fontSize: 11, fontWeight: "700" }}>Apply</Text>
+            <Icon name="magnify" size={16} color="#ffffff" style={{ marginRight: 4 }} />
+            <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>Search</Text>
           </TouchableOpacity>
         </View>
-      )}
-    </View>
+
+        {/* Validation warning */}
+        {!!hsnValidationMessage && (
+          <View style={{ flexDirection: "row", alignItems: "center", marginTop: 4, paddingHorizontal: 2 }}>
+            <Icon name="alert-circle-outline" size={14} color="#ef4444" style={{ marginRight: 4 }} />
+            <Text style={{ color: "#ef4444", fontSize: 11, fontWeight: "600" }}>{hsnValidationMessage}</Text>
+          </View>
+        )}
+
+        {/* Contextual Suggestion Banner */}
+        {hsnSuggestedItem && !predictHsnCode && (
+          <View
+            style={{
+              marginTop: 8,
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: darkMode ? "#1e293b" : "#eef2ff",
+              borderWidth: 1,
+              borderColor: darkMode ? "#3730a3" : "#c7d2fe",
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <Icon name="lightbulb-on-outline" size={14} color="#6366f1" style={{ marginRight: 4 }} />
+                <Text style={{ fontSize: 11, fontWeight: "800", color: "#4f46e5" }}>
+                  Suggested: HSN {hsnSuggestedItem.hsnCode} ({hsnSuggestedItem.gstRate || "5%"})
+                </Text>
+              </View>
+              <Text numberOfLines={1} style={{ fontSize: 11, color: theme.text, marginTop: 2 }}>
+                {hsnSuggestedItem.description}
+              </Text>
+            </View>
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() => applySuggestedHsn(hsnSuggestedItem)}
+              style={{
+                backgroundColor: "#4f46e5",
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+              }}
+            >
+              <Text style={{ color: "#fff", fontSize: 11, fontWeight: "700" }}>Apply</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+      </View>
+    )}
 
     {/* 📝 DESCRIPTION (OPTIONAL) SECTION */}
     <View style={{ marginTop: 10 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-        <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>Description (Optional)</Text>
+        <Text style={{ fontSize: 12, fontWeight: "700", color: "#64748b" }}>
+          {isRestaurantPurchase ? "Notes / Remarks (Optional)" : "Description (Optional)"}
+        </Text>
         {isDescriptionManuallyEdited && (
           <Text style={{ fontSize: 10, color: "#16a34a", fontWeight: "700" }}>Custom description preserved</Text>
         )}
@@ -2936,7 +4446,7 @@ function RetailScanScreen({ navigation, route }) {
       <TextInput
         value={predictDescription}
         onChangeText={handleDescriptionTextChange}
-        placeholder="Official HSN description or custom notes..."
+        placeholder={isRestaurantPurchase ? "e.g. Fresh farm chicken, batch details or vendor note..." : "Official HSN description or custom notes..."}
         placeholderTextColor={darkMode ? "#94a3b8" : "#64748b"}
         multiline={true}
         numberOfLines={3}
@@ -2962,7 +4472,9 @@ function RetailScanScreen({ navigation, route }) {
                   onPress={handleConfirmPredictedProduct}
                   style={{ backgroundColor: "#16a34a", padding: 14, borderRadius: 12, marginTop: 18, alignItems: "center" }}
                 >
-                  <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 16 }}>✓ Add to Scanned List</Text>
+                  <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 16 }}>
+                    {isRestaurantPurchase ? "✓ Add Grocery to Purchase List" : "✓ Add to Scanned List"}
+                  </Text>
                 </TouchableOpacity>
               </ScrollView>
             )}
@@ -3496,8 +5008,8 @@ actionCircleBtn: {
   borderColor: 'rgba(255,255,255,0.2)' 
 } , overlay: { ...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center' },
   scanRow: { flexDirection: "row", alignItems: "center", justifyContent: 'center', padding: 0 },
-  salesScanBox: { width: '80%', height: 140, justifyContent: "center", alignItems: "center", backgroundColor: 'transparent', borderRadius: 16,marginTop: 45, },
-  tabletSalesScanBox: { width: "90%", height: 105 },
+  salesScanBox: { width: '80%', height: 132, justifyContent: "center", alignItems: "center", backgroundColor: 'transparent', borderRadius: 16, marginTop: 8 },
+  tabletSalesScanBox: { width: "90%", height: 105, marginTop: 4 },
   corner: { position: "absolute", width: 20, height: 20,borderColor: "#22c55e" },
   topLeft: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 8 },
   topRight: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 8 },
@@ -3565,8 +5077,8 @@ export default function ScanScreen(props) {
 
   const isPurchaseMode = props.route?.params?.isPurchase || props.route?.params?.mode === "purchase";
   if (isRestaurant && !isPurchaseMode) {
-    return <AddFoodsScreen {...props} />;
+    return <FoodScanScreen {...props} />;
   }
 
-  return <RetailScanScreen {...props} />;
+  return <RetailScanScreen {...props} isRestaurant={isRestaurant} isPurchaseMode={isPurchaseMode} />;
 }

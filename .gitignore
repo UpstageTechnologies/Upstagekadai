@@ -73,7 +73,19 @@ yarn-error.log
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+
+# Environment variables & sensitive configuration
 .env
-.env
-.env
-.env
+.env.*
+!.env.example
+functions/.env
+functions/.env.*
+!functions/.env.example
+.runtimeconfig.json
+*.pem
+*.p12
+*.key
+*service-account*.json
+*serviceAccount*.json
+secret*.json
+

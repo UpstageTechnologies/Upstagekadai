@@ -59,8 +59,8 @@ describe("Upstage POS – Subscription Screen Flow & Integration Tests", () => {
       };
 
       expect(firestorePayload.userPlan).toBe("Premium");
-      expect(firestorePayload.inventoryLimit).toBe(200);
-      expect(firestorePayload.purchaseLimit).toBe(200);
+      expect(firestorePayload.inventoryLimit).toBe(100);
+      expect(firestorePayload.purchaseLimit).toBe(100);
       expect(firestorePayload.reportLimitMonths).toBe(3);
       expect(firestorePayload.razorpayPaymentId).toBe("pay_test_123456");
       expect(firestorePayload.subscriptionExpiry).toBe(NOW + 30 * ONE_DAY_MS);
@@ -87,8 +87,8 @@ describe("Upstage POS – Subscription Screen Flow & Integration Tests", () => {
       };
 
       expect(firestorePayload.userPlan).toBe("Pro");
-      expect(firestorePayload.inventoryLimit).toBe(-1); // Unlimited
-      expect(firestorePayload.purchaseLimit).toBe(-1);  // Unlimited
+      expect(firestorePayload.inventoryLimit).toBe(200);
+      expect(firestorePayload.purchaseLimit).toBe(200);
       expect(firestorePayload.reportLimitMonths).toBe(-1); // Unlimited
       expect(firestorePayload.subscriptionExpiry).toBe(NOW + 365 * ONE_DAY_MS);
     });

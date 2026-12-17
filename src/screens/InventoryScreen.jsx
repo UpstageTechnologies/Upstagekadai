@@ -35,6 +35,7 @@ import {
 } from "firebase/firestore";
 import { getSession } from "../utils/session";
 import { getEffectiveProductPrice } from "../utils/pricing";
+import { getPlanLimits, normalizePlanName } from "../utils/subscriptionService";
 import { useTheme } from "../theme/ThemeContext";
 import { launchImageLibrary, launchCamera } from "react-native-image-picker";
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
@@ -46,6 +47,8 @@ import {
   markProductAsExpired,
   calculateExpiredLoss,
 } from "../utils/expiredProductsService";
+import WasteManagementScreen from "./WasteManagementScreen";
+import { WASTE_REASONS } from "../utils/wasteManagementService";
 import RestaurantMenuScreen from "./restaurant/RestaurantMenuScreen";
 import { fetchAndCacheShopType, getCachedShopType, isRestaurantShop } from "../utils/restaurantMode";
 import bluetoothPrinter from "../utils/bluetoothPrinter";
@@ -54,6 +57,7 @@ import {
   lookupHSNCode,
   searchHSNByProductDetails,
   suggestHSNCode,
+  resolveOrCreateHSN,
   getHSNDescription,
   getHSNEntry,
   deriveCategoryFromHSN,
@@ -222,8 +226,9 @@ const FloatingLabelInput = ({ label, value, onChangeText, theme, keyboardType, a
   );
 };
 
-function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: propIsRest }) {
-  const navigation = useNavigation(); 
+function RetailInventoryScreen({ appMode, navigation: passedNav, route: passedRoute, isRestaurant: propIsRest }) {
+  const navigation = useNavigation() || passedNav;
+  const route = passedRoute || { params: {} };
   const { width, height } = useWindowDimensions();
   const isLandscape = width > height;
 
@@ -277,6 +282,9 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
   const [currentMode, setCurrentMode] = useState("local");
   const [shopName, setShopName] = useState("MY SHOP");
   const [userPlan, setUserPlan] = useState("Basic");
+  const normalizedPlan = normalizePlanName(userPlan);
+  const planInventoryLimit = userPlan === "Expired" ? 0 : getPlanLimits(normalizedPlan).inventoryLimit;
+  const planLimitLabel = planInventoryLimit === -1 ? "Unlimited" : `${planInventoryLimit}`;
 
   // EDIT MODAL: ONLINE SALE TOGGLE STATE
   const [editIsOnlineSaleEnabled, setEditIsOnlineSaleEnabled] = useState(true);
@@ -302,6 +310,9 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
   const [subcategorySearch, setSubcategorySearch] = useState("");
   const [sharedSubcategories, setSharedSubcategories] = useState([]);
   const [subcategoriesLoadingEdit, setSubcategoriesLoadingEdit] = useState(false);
+  const [mainCategoryErrorEdit, setMainCategoryErrorEdit] = useState("");
+  const [savingMainCategory, setSavingMainCategory] = useState(false);
+  const savingMainCategoryRef = useRef(false);
   const [subcategoryErrorEdit, setSubcategoryErrorEdit] = useState("");
   const [savingSubcategory, setSavingSubcategory] = useState(false);
   const savingSubcategoryRef = useRef(false);
@@ -637,6 +648,140 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
     };
   }, [editMainCategory]);
 
+  const normalizeEditCatName = (val) => String(val || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+
+  const addMainCategoryFromSearch = async () => {
+    const name = mainCategorySearch.trim().replace(/\s+/g, " ");
+    if (!name || savingMainCategoryRef.current) return;
+
+    const normalizedName = normalizeEditCatName(name);
+    const existing = mainCategories.find(category =>
+      normalizeEditCatName(category.name || category.categoryName) === normalizedName
+    );
+    if (existing) {
+      setEditMainCategory(existing.id);
+      setEditSubcategory("");
+      setSubcategorySearch("");
+      setMainCategorySearch("");
+      setMainCategoryOpen(false);
+      Keyboard.dismiss();
+      return;
+    }
+
+    savingMainCategoryRef.current = true;
+    setSavingMainCategory(true);
+    setMainCategoryErrorEdit("");
+    try {
+      const categoriesRef = collection(db, "categories");
+      const latestSnapshot = await getDocs(categoriesRef);
+      const duplicate = latestSnapshot.docs.find(categoryDoc => {
+        const data = categoryDoc.data();
+        return normalizeEditCatName(data.name || data.categoryName) === normalizedName;
+      });
+
+      let targetId = "";
+      if (duplicate) {
+        targetId = duplicate.id;
+        setMainCategories(current => current.some(c => c.id === targetId) ? current : [...current, { id: targetId, ...duplicate.data() }]);
+      } else {
+        const created = await addDoc(categoriesRef, { name, createdAt: serverTimestamp() });
+        targetId = created.id;
+        setMainCategories(current => current.some(c => c.id === targetId) ? current : [...current, { id: targetId, name }]);
+      }
+
+      setEditMainCategory(targetId);
+      setEditSubcategory("");
+      setSubcategorySearch("");
+      setMainCategorySearch("");
+      setMainCategoryOpen(false);
+      Keyboard.dismiss();
+    } catch (error) {
+      setMainCategoryErrorEdit("Could not add category. Check connection.");
+    } finally {
+      savingMainCategoryRef.current = false;
+      setSavingMainCategory(false);
+    }
+  };
+
+  const ensureEditCategoryAndSubcategoryFromHsn = async (resolved) => {
+    if (!resolved) return { mainCategoryId: editMainCategory, mainCategoryName: "", subcategoryId: editSubcategory, subcategoryName: "" };
+    const targetMainName = (resolved.mainCategory || "").trim();
+    const targetSubName = (resolved.subcategory || resolved.mainCategory || "").trim();
+
+    let mainCatId = editMainCategory || "";
+    let mainCatName = "";
+    if (mainCatId) {
+      const currentCat = mainCategories.find(c => c.id === mainCatId);
+      mainCatName = currentCat?.name || currentCat?.categoryName || "";
+    }
+
+    try {
+      if (!mainCatId && targetMainName) {
+        const normMain = normalizeEditCatName(targetMainName);
+        let matchedCat = mainCategories.find(c => normalizeEditCatName(c.name || c.categoryName) === normMain);
+        if (!matchedCat) {
+          const catsSnapshot = await getDocs(collection(db, "categories"));
+          const remoteDocs = catsSnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+          matchedCat = remoteDocs.find(c => normalizeEditCatName(c.name || c.categoryName) === normMain);
+          if (matchedCat) {
+            setMainCategories(current => current.some(c => c.id === matchedCat.id) ? current : [...current, matchedCat]);
+          }
+        }
+        if (matchedCat) {
+          mainCatId = matchedCat.id;
+          mainCatName = matchedCat.name || matchedCat.categoryName || targetMainName;
+        } else if (auth.currentUser) {
+          const createdCat = await addDoc(collection(db, "categories"), { name: targetMainName, createdAt: serverTimestamp() });
+          mainCatId = createdCat.id;
+          mainCatName = targetMainName;
+          setMainCategories(current => current.some(c => c.id === mainCatId) ? current : [...current, { id: mainCatId, name: mainCatName }]);
+        }
+        if (mainCatId) setEditMainCategory(mainCatId);
+      }
+
+      let subId = editSubcategory || "";
+      let subName = "";
+      if (subId) {
+        const currentSub = sharedSubcategories.find(s => s.id === subId);
+        subName = currentSub?.name || currentSub?.categoryName || "";
+      }
+
+      if (mainCatId && !subId && targetSubName && auth.currentUser) {
+        const normSub = normalizeEditCatName(targetSubName);
+        const subRef = collection(db, "categories", mainCatId, "subcategories");
+        const subSnapshot = await getDocs(subRef);
+        const existingSubDoc = subSnapshot.docs.find(d => {
+          const data = d.data();
+          return normalizeEditCatName(data.name || data.categoryName) === normSub;
+        });
+        if (existingSubDoc) {
+          subId = existingSubDoc.id;
+          subName = existingSubDoc.data().name || existingSubDoc.data().categoryName || targetSubName;
+        } else {
+          const createdSub = await addDoc(subRef, { name: targetSubName, createdAt: serverTimestamp() });
+          subId = createdSub.id;
+          subName = targetSubName;
+        }
+        setSharedSubcategories(current => current.some(s => s.id === subId) ? current : [...current, { id: subId, name: subName }]);
+        setEditSubcategory(subId);
+      }
+
+      return {
+        mainCategoryId: mainCatId,
+        mainCategoryName: mainCatName || targetMainName,
+        subcategoryId: subId,
+        subcategoryName: subName || targetSubName,
+      };
+    } catch (err) {
+      return {
+        mainCategoryId: mainCatId,
+        mainCategoryName: mainCatName || targetMainName,
+        subcategoryId: editSubcategory || "",
+        subcategoryName: targetSubName,
+      };
+    }
+  };
+
   const addSubcategoryFromSearch = async () => {
     const name = subcategorySearch.trim().replace(/\s+/g, " ");
     if (!name || !editMainCategory || savingSubcategoryRef.current) return;
@@ -708,7 +853,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
   }, [isFocused, activeTab, selectedCategory?.id]);
 
   const saveSelectedProducts = async () => {
-    const currentLimit = userPlan === "Premium" ? 200 : userPlan === "Basic" ? 10 : -1;
+    const currentLimit = planInventoryLimit;
     if (currentLimit !== -1 && tempSelectedIds.length > currentLimit) {
       Alert.alert("Limit Exceeded", `${userPlan} plan-ku maximum ${currentLimit} products mattum thaan choose panna mudiyum!`);
       return;
@@ -1094,8 +1239,45 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
 
     const selectedMainCatData = mainCategories.find(c => c.id === editMainCategory);
     const selectedSubcatData = sharedSubcategories.find(s => s.id === editSubcategory);
-    const savedCategoryName = selectedMainCatData?.name || selectedMainCatData?.categoryName || selectedItem.category || "General";
-    const savedSubcategoryName = selectedSubcatData?.name || selectedSubcatData?.categoryName || selectedItem.subcategoryName || "";
+    let savedCategoryName = selectedMainCatData?.name || selectedMainCatData?.categoryName || selectedItem.category || "";
+    let savedSubcategoryName = selectedSubcatData?.name || selectedSubcatData?.categoryName || selectedItem.subcategoryName || "";
+
+    let finalHsnCode = (editHsnCode || "").trim();
+    let resolvedForEdit = null;
+    if (!finalHsnCode) {
+      resolvedForEdit = await resolveOrCreateHSN({
+        category: savedCategoryName,
+        subcategory: savedSubcategoryName,
+        brand: editBrand,
+        productName: editName,
+      });
+      if (resolvedForEdit?.hsnCode) {
+        finalHsnCode = resolvedForEdit.hsnCode;
+      }
+    }
+
+    const derivedHsn = deriveCategoryFromHSN(finalHsnCode);
+    const categoryPayload = resolvedForEdit || {
+      mainCategory: derivedHsn.mainCategory,
+      subcategory: derivedHsn.subcategory,
+      category: derivedHsn.fullCategory,
+      description: derivedHsn.description,
+    };
+
+    let resolvedMainCatId = editMainCategory || "";
+    let resolvedSubCatId = editSubcategory || "";
+    if (!resolvedMainCatId || !resolvedSubCatId) {
+      const synced = await ensureEditCategoryAndSubcategoryFromHsn(categoryPayload);
+      if (!resolvedMainCatId && synced.mainCategoryId) {
+        resolvedMainCatId = synced.mainCategoryId;
+        savedCategoryName = synced.mainCategoryName || savedCategoryName;
+      }
+      if (!resolvedSubCatId && synced.subcategoryId) {
+        resolvedSubCatId = synced.subcategoryId;
+        savedSubcategoryName = synced.subcategoryName || savedSubcategoryName;
+      }
+    }
+    if (!savedCategoryName) savedCategoryName = categoryPayload.mainCategory || "General";
 
     try {
       let finalImageUrl = editImage || selectedItem.image || "";
@@ -1117,14 +1299,14 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
           brand: editBrand,
           image: finalImageUrl,
           category: savedCategoryName,
-          categoryId: editMainCategory || "",
+          categoryId: resolvedMainCatId,
           categoryName: savedCategoryName,
-          subcategoryId: editSubcategory || "",
+          subcategoryId: resolvedSubCatId,
           subcategoryName: savedSubcategoryName,
           unitType: editUnitType || "Qty",
           size: editSize || "",
-          hsnCode: (editHsnCode || "").trim(),
-          description: (editDescription || "").trim(),
+          hsnCode: finalHsnCode,
+          description: (editDescription || "").trim() || categoryPayload.description || derivedHsn.description || "",
           isOnlineSaleEnabled: editIsOnlineSaleEnabled !== false,
           updatedAt: serverTimestamp()
         }
@@ -1213,12 +1395,20 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
     }
   };
 
-  const handleSelectEditHsnResult = (item) => {
+  const handleSelectEditHsnResult = async (item) => {
     setEditHsnCode(item.hsnCode);
     setEditDescription(item.description);
     setIsDescriptionManuallyEdited(false);
     setHsnValidationMessage("");
     setHsnSearchModalVisible(false);
+    if (item.hsnCode) {
+      const derived = deriveCategoryFromHSN(item.hsnCode);
+      await ensureEditCategoryAndSubcategoryFromHsn({
+        mainCategory: derived.mainCategory,
+        subcategory: derived.subcategory,
+        category: derived.fullCategory,
+      });
+    }
   };
 
   const handleClearEditHsn = () => {
@@ -1645,15 +1835,15 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                 ? (isRestaurant ? "IMPORT FOOD MENU" : "IMPORT PRODUCTS")
                 : activeTab === "promotions"
                 ? (isRestaurant ? "FOOD OFFERS & COMBOS" : "PROMOTIONS")
-                : activeTab === "expired"
-                ? "EXPIRED PRODUCTS"
+                : (activeTab === "waste" || activeTab === "expired")
+                ? (isRestaurant ? "FOOD WASTE & SPOILAGE" : "WASTE & SPOILAGE MANAGEMENT")
                 : activeTab.toUpperCase()}
             </Text>
           </View>
 
           {/* Professional Header Action: Green Choose Button replacing Plan Badge */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {((userPlan === "Basic" && items.length > 10) || (userPlan === "Premium" && items.length > 200)) && (
+            {planInventoryLimit !== -1 && items.length > planInventoryLimit && (
               <TouchableOpacity 
                 onPress={() => {
                   setTempSelectedIds(selectedAllowedIds);
@@ -1673,7 +1863,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                 }}
               >
                 <Text style={{ color: "#fff", fontSize: 12, fontWeight: "bold" }}>
-                  ⚙️ Choose {userPlan === "Basic" ? "10" : "200"}
+                  ⚙️ Choose {planLimitLabel}
                 </Text>
               </TouchableOpacity>
             )}
@@ -1697,7 +1887,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                 <Text style={[styles.menuSub, { color: theme.subText }]}>
                   {isRestaurant
                     ? `Manage food menu (${items.length} items)`
-                    : `Manage products (${userPlan === "Pro" ? "Unlimited" : userPlan === "Premium" ? `${items.length}/200` : `${items.length}/10`})`}
+                    : `Manage products (${planInventoryLimit === -1 ? "Unlimited" : `${items.length}/${planInventoryLimit}`})`}
                 </Text>
               </View>
               <Text style={{ color: theme.subText, fontSize: 18 }}>›</Text>
@@ -1823,6 +2013,31 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                   {isRestaurant
                     ? "Create restaurant special offers & combo deals"
                     : "Create and manage shop promotions"}
+                </Text>
+              </View>
+              <Text style={{ color: theme.subText, fontSize: 18 }}>›</Text>
+            </TouchableOpacity>
+
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+            {/* Card 8: Waste & Spoilage Management (Shop & Restaurant) */}
+            <TouchableOpacity style={styles.menuItem} onPress={() => setActiveTab("waste")}>
+              <View style={[styles.menuIconBox, { backgroundColor: darkMode ? "#450a0a" : "#fee2e2" }]}>
+                <MaterialCommunityIcons name="delete-alert-outline" size={20} color="#ef4444" />
+              </View>
+              <View style={{ flex: 1, marginLeft: 12 }}>
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <Text style={[styles.menuTitle, { color: theme.text, marginRight: 8 }]}>
+                    {isRestaurant ? "Food Waste & Spoilage" : "Waste & Spoilage Management"}
+                  </Text>
+                  <View style={{ backgroundColor: "#fee2e2", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                    <Text style={{ color: "#ef4444", fontSize: 10, fontWeight: "bold" }}>Loss Tracking</Text>
+                  </View>
+                </View>
+                <Text style={[styles.menuSub, { color: theme.subText }]}>
+                  {isRestaurant
+                    ? "Track spoiled food, kitchen burn, plate waste & loss"
+                    : "Track expired products, damage & calculate loss"}
                 </Text>
               </View>
               <Text style={{ color: theme.subText, fontSize: 18 }}>›</Text>
@@ -2013,6 +2228,11 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
           </View>
         </View>
       </Modal>
+
+      {/* WASTE & SPOILAGE MANAGEMENT VIEW */}
+      {(activeTab === "waste" || activeTab === "expired") && (
+        <WasteManagementScreen navigation={navigation} route={route} />
+      )}
 
       {/* 2. CATEGORIES LIST VIEW */}
       {activeTab === "categories" && !selectedCategory && (
@@ -2225,7 +2445,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
             renderItem={({ item, index }) => {
               const itemPricing = getEffectiveProductPrice(item);
               const shownPrice = itemPricing.valid ? itemPricing.effectivePrice : Number(item.salesPrice) || 0;
-              const planLimit = userPlan === "Pro" ? -1 : userPlan === "Premium" ? 200 : 10;
+              const planLimit = planInventoryLimit;
               
               // Dynamic locking logic based on Plan & User-Selected Allowed Products
               const isLocked = !isRestaurant && planLimit !== -1 && items.length > planLimit && (
@@ -2524,13 +2744,13 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
               📌 Choose Active Products for {userPlan} Plan
             </Text>
             <Text style={{ color: theme.subText, fontSize: 12, marginBottom: 10 }}>
-              Selected: {tempSelectedIds.length} / {userPlan === "Basic" ? 10 : 200}
+              Selected: {tempSelectedIds.length} / {planInventoryLimit === -1 ? "Unlimited" : planInventoryLimit}
             </Text>
 
             <ScrollView style={{ maxHeight: 300, marginBottom: 12 }}>
               {items.map((prod) => {
                 const isSelected = tempSelectedIds.includes(prod.id);
-                const maxAllowed = userPlan === "Basic" ? 10 : 200;
+                const maxAllowed = planInventoryLimit;
                 return (
                   <TouchableOpacity
                     key={prod.id}
@@ -2538,7 +2758,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                       if (isSelected) {
                         setTempSelectedIds(tempSelectedIds.filter(id => id !== prod.id));
                       } else {
-                        if (tempSelectedIds.length >= maxAllowed) {
+                        if (maxAllowed !== -1 && tempSelectedIds.length >= maxAllowed) {
                           Alert.alert("Limit Reached", `You can only select up to ${maxAllowed} products for the ${userPlan} plan.`);
                           return;
                         }
@@ -2738,10 +2958,33 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
             />
 
             <Text style={{ fontSize: 12, fontWeight: "700", color: theme.subText, marginBottom: 4 }}>
-              Reason for Expiration (Optional)
+              Reason for Waste / Expiration *
             </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+              {WASTE_REASONS.slice(0, 6).map((r) => {
+                const isSelected = expireReason === r.label;
+                return (
+                  <TouchableOpacity
+                    key={r.id}
+                    onPress={() => setExpireReason(r.label)}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: 6,
+                      backgroundColor: isSelected ? "#ef4444" : darkMode ? "#1e293b" : "#f1f5f9",
+                      borderWidth: 1,
+                      borderColor: isSelected ? "#ef4444" : theme.border,
+                    }}
+                  >
+                    <Text style={{ fontSize: 10, fontWeight: "700", color: isSelected ? "#fff" : theme.text }}>
+                      {r.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
             <TextInput
-              placeholder="e.g. Past shelf life / damaged"
+              placeholder="e.g. Past shelf life / damaged / burnt"
               placeholderTextColor="#888"
               value={expireReason}
               onChangeText={setExpireReason}
@@ -3069,7 +3312,7 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                 <View style={{ marginTop: 8, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: darkMode ? "#334155" : "#e5e7eb", backgroundColor: darkMode ? "#0f172a" : "#ffffff", shadowColor: "#0f172a", shadowOpacity: 0.1, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 5 }}>
                   <View style={{ minHeight: 44, paddingHorizontal: 10, borderRadius: 10, backgroundColor: darkMode ? "#1e293b" : "#f3f4f6", flexDirection: "row", alignItems: "center" }}>
                     <Icon name="magnify" size={20} color="#64748b" />
-                    <TextInput value={mainCategorySearch} onChangeText={setMainCategorySearch} placeholder="Search categories" placeholderTextColor="#9ca3af" returnKeyType="search" style={{ flex: 1, paddingVertical: 8, paddingHorizontal: 8, color: theme.text, fontSize: 14 }} />
+                    <TextInput value={mainCategorySearch} onChangeText={setMainCategorySearch} placeholder="Search or add a category" placeholderTextColor="#9ca3af" returnKeyType="search" style={{ flex: 1, paddingVertical: 8, paddingHorizontal: 8, color: theme.text, fontSize: 14 }} />
                   </View>
                   {categoriesLoading ? <ActivityIndicator color="#16a34a" style={{ padding: 16 }} /> : (
                     <ScrollView style={{ maxHeight: Math.min(height * 0.3, 230), marginTop: 6 }} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
@@ -3090,9 +3333,18 @@ function RetailInventoryScreen({ appMode, navigation: passedNav, isRestaurant: p
                           </TouchableOpacity>
                         );
                       })}
-                      {!mainCategories.length && <Text style={{ padding: 12, color: "#6b7280", fontSize: 13 }}>No main categories found.</Text>}
+                      {!mainCategories.length && <Text style={{ padding: 12, color: "#6b7280", fontSize: 13 }}>No main categories found. Type above to add one.</Text>}
+                      {!!mainCategorySearch.trim() && !mainCategories.some(category => normalizeEditCatName(category.name || category.categoryName) === normalizeEditCatName(mainCategorySearch)) && (
+                        <TouchableOpacity activeOpacity={0.7} disabled={savingMainCategory} onPress={addMainCategoryFromSearch} style={{ minHeight: 48, marginTop: 5, paddingHorizontal: 10, borderRadius: 9, backgroundColor: darkMode ? "#064e3b" : "#ecfdf3", flexDirection: "row", alignItems: "center" }}>
+                          {savingMainCategory ? <ActivityIndicator size="small" color="#16a34a" /> : <Icon name="plus-circle-outline" size={20} color="#16a34a" />}
+                          <Text numberOfLines={2} style={{ flex: 1, marginLeft: 8, color: "#16a34a", fontSize: 14, fontWeight: "700" }}>
+                            {savingMainCategory ? "Adding category…" : "Add \"" + mainCategorySearch.trim() + "\""}
+                          </Text>
+                        </TouchableOpacity>
+                      )}
                     </ScrollView>
                   )}
+                  {!!mainCategoryErrorEdit && <Text style={{ marginTop: 7, paddingHorizontal: 4, color: "#dc2626", fontSize: 12 }}>{mainCategoryErrorEdit}</Text>}
                 </View>
               )}
             </View>

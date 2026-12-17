@@ -12,6 +12,9 @@ import {
   canAccessReportForDate,
   canAccessShopUID,
   resolveUserSubscription,
+  isSalesScannerLocked,
+  isPurchaseScannerLocked,
+  isProductScannerLocked,
 } from "../src/utils/subscriptionService";
 
 describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () => {
@@ -49,11 +52,24 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
       expect(basic.days.yearly).toBe(365);
     });
 
-    it("should define Premium plan with 200 inventory items, 200 purchases, and 3 months reports", () => {
+    it("should define Partner plan with 50 inventory items, 50 purchases, locked sales scanner, unlocked purchase/product scanners", () => {
+      const partner = PLAN_CONFIG[PLAN_NAMES.PARTNER];
+      expect(partner.name).toBe("Partner");
+      expect(partner.limits.inventoryLimit).toBe(50);
+      expect(partner.limits.purchaseLimit).toBe(50);
+      expect(partner.limits.reportLimitMonths).toBe(1);
+      expect(partner.days.monthly).toBe(30);
+      expect(partner.prices.monthly).toBe(299);
+      expect(isSalesScannerLocked(PLAN_NAMES.PARTNER, 0)).toBe(true);
+      expect(isPurchaseScannerLocked(PLAN_NAMES.PARTNER)).toBe(false);
+      expect(isProductScannerLocked(PLAN_NAMES.PARTNER)).toBe(false);
+    });
+
+    it("should define Premium plan with 100 inventory items, 100 purchases, and 3 months reports", () => {
       const premium = PLAN_CONFIG[PLAN_NAMES.PREMIUM];
       expect(premium.name).toBe("Premium");
-      expect(premium.limits.inventoryLimit).toBe(200);
-      expect(premium.limits.purchaseLimit).toBe(200);
+      expect(premium.limits.inventoryLimit).toBe(100);
+      expect(premium.limits.purchaseLimit).toBe(100);
       expect(premium.limits.reportLimitMonths).toBe(3);
       expect(premium.days.monthly).toBe(30);
       expect(premium.days.yearly).toBe(365);
@@ -61,11 +77,11 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
       expect(premium.prices.yearly).toBe(4999);
     });
 
-    it("should define Pro plan with unlimited (-1) inventory, purchases, and journal reports", () => {
+    it("should define Pro plan with 200 inventory items, 200 purchases, and unlimited (-1) journal reports", () => {
       const pro = PLAN_CONFIG[PLAN_NAMES.PRO];
       expect(pro.name).toBe("Pro");
-      expect(pro.limits.inventoryLimit).toBe(-1);
-      expect(pro.limits.purchaseLimit).toBe(-1);
+      expect(pro.limits.inventoryLimit).toBe(200);
+      expect(pro.limits.purchaseLimit).toBe(200);
       expect(pro.limits.reportLimitMonths).toBe(-1);
       expect(pro.days.monthly).toBe(30);
       expect(pro.days.yearly).toBe(365);
@@ -173,17 +189,25 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
         expect(canAddInventoryItem(11, PLAN_NAMES.BASIC, false)).toBe(false);
       });
 
-      it("Premium plan: can add up to 200 items; 200th item and beyond blocked", () => {
-        expect(canAddInventoryItem(10, PLAN_NAMES.PREMIUM, false)).toBe(true);
-        expect(canAddInventoryItem(199, PLAN_NAMES.PREMIUM, false)).toBe(true);
-        expect(canAddInventoryItem(200, PLAN_NAMES.PREMIUM, false)).toBe(false);
-        expect(canAddInventoryItem(250, PLAN_NAMES.PREMIUM, false)).toBe(false);
+      it("Partner plan: can add up to 50 items; 50th item and beyond blocked", () => {
+        expect(canAddInventoryItem(0, PLAN_NAMES.PARTNER, false)).toBe(true);
+        expect(canAddInventoryItem(49, PLAN_NAMES.PARTNER, false)).toBe(true);
+        expect(canAddInventoryItem(50, PLAN_NAMES.PARTNER, false)).toBe(false);
+        expect(canAddInventoryItem(51, PLAN_NAMES.PARTNER, false)).toBe(false);
       });
 
-      it("Pro plan: unlimited items allowed", () => {
+      it("Premium plan: can add up to 100 items; 100th item and beyond blocked", () => {
+        expect(canAddInventoryItem(10, PLAN_NAMES.PREMIUM, false)).toBe(true);
+        expect(canAddInventoryItem(99, PLAN_NAMES.PREMIUM, false)).toBe(true);
+        expect(canAddInventoryItem(100, PLAN_NAMES.PREMIUM, false)).toBe(false);
+        expect(canAddInventoryItem(150, PLAN_NAMES.PREMIUM, false)).toBe(false);
+      });
+
+      it("Pro plan: can add up to 200 items; 200th item and beyond blocked", () => {
         expect(canAddInventoryItem(10, PLAN_NAMES.PRO, false)).toBe(true);
-        expect(canAddInventoryItem(200, PLAN_NAMES.PRO, false)).toBe(true);
-        expect(canAddInventoryItem(5000, PLAN_NAMES.PRO, false)).toBe(true);
+        expect(canAddInventoryItem(199, PLAN_NAMES.PRO, false)).toBe(true);
+        expect(canAddInventoryItem(200, PLAN_NAMES.PRO, false)).toBe(false);
+        expect(canAddInventoryItem(250, PLAN_NAMES.PRO, false)).toBe(false);
       });
 
       it("Expired plan: cannot add any inventory items regardless of plan", () => {
@@ -255,8 +279,8 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
       const res = resolveUserSubscription(userData, NOW);
       expect(res.plan).toBe("Premium");
       expect(res.status).toBe("active");
-      expect(res.limits.inventoryLimit).toBe(200);
-      expect(res.limits.purchaseLimit).toBe(200);
+      expect(res.limits.inventoryLimit).toBe(100);
+      expect(res.limits.purchaseLimit).toBe(100);
       // PRO unlimited features are not permitted
       expect(res.limits.inventoryLimit).not.toBe(-1);
     });
@@ -270,8 +294,8 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
       const res = resolveUserSubscription(userData, NOW);
       expect(res.plan).toBe("Pro");
       expect(res.status).toBe("active");
-      expect(res.limits.inventoryLimit).toBe(-1);
-      expect(res.limits.purchaseLimit).toBe(-1);
+      expect(res.limits.inventoryLimit).toBe(200);
+      expect(res.limits.purchaseLimit).toBe(200);
       expect(res.limits.reportLimitMonths).toBe(-1);
     });
 
@@ -337,7 +361,7 @@ describe("Upstage POS – Complete Subscription System Audit & Unit Tests", () =
       };
       const res = resolveUserSubscription(userData, NOW);
       expect(res.plan).toBe("Pro");
-      expect(res.limits.inventoryLimit).toBe(-1);
+      expect(res.limits.inventoryLimit).toBe(200);
       expect(res.remainingDays).toBe(365);
     });
 

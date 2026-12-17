@@ -41,12 +41,15 @@ export default function SplashScreen({
       return;
     }
 
-    // If session is a staff account (waiter, kitchen, or employee)
+    // If session is a staff account
     if (session.staffId) {
-      if (session.role === "waiter") {
+      const r = String(session.role || "").toLowerCase();
+      if (r === "waiter") {
         navigation.replace("WaiterOrder");
-      } else if (session.role === "kitchen") {
+      } else if (r === "kitchen") {
         navigation.replace("KitchenDisplay");
+      } else if (r === "finance_manager" || r === "accountant") {
+        navigation.replace("FinanceDashboard");
       } else {
         navigation.replace("Dashboard");
       }

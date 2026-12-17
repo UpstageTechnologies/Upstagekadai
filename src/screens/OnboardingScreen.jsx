@@ -4,15 +4,13 @@ import {
   View,
   Text,
   Image,
-  Dimensions,
+  useWindowDimensions,
   FlatList,
   TouchableOpacity,
   StyleSheet,
   StatusBar,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-
-const { width } = Dimensions.get("window");
 
 const slides = [
   {
@@ -41,6 +39,8 @@ const slides = [
 ];
 
 export default function OnboardingScreen({ navigation }) {
+  const { width, height } = useWindowDimensions();
+  const isLandscape = width > height;
 
   const [currentIndex, setCurrentIndex] =
     useState(0);
@@ -74,12 +74,18 @@ export default function OnboardingScreen({ navigation }) {
         keyExtractor={(item) => item.id}
       renderItem={({ item }) => (
 
-  <View style={styles.slide}>
+  <View style={[styles.slide, { width, alignItems: "center", justifyContent: "center" }]}>
 
     <Image
       source={item.image}
-      style={styles.image}
-      resizeMode="cover"
+      style={[
+        styles.image,
+        {
+          width: isLandscape ? Math.min(width, 900) : width,
+          height: "98%",
+        },
+      ]}
+      resizeMode={isLandscape ? "contain" : "cover"}
     />
 
   </View>
@@ -105,7 +111,10 @@ export default function OnboardingScreen({ navigation }) {
 
       {/* BUTTON */}
       <TouchableOpacity
-        style={styles.button}
+        style={[
+          styles.button,
+          isLandscape && { maxWidth: 420, width: "100%", alignSelf: "center", marginBottom: 24, paddingVertical: 14 },
+        ]}
         onPress={async () => {
 
           if (currentIndex < slides.length - 1) {
@@ -153,13 +162,11 @@ const styles = StyleSheet.create({
   },
 
 slide: {
-  width,
   height: "100%",
 },
 
 
 image: {
-  width: width,
   height: "98%",
 },
 

@@ -19,6 +19,8 @@ import {
 import { db } from "../utils/firebaseConfig";
 import { doc, getDoc, getDocs, collection, updateDoc } from "firebase/firestore";
 import { saveSession } from "../utils/session";
+import { verifyPassword } from "../utils/cryptoUtils";
+import { isStaffActiveAndApproved, normalizeRole, FINANCE_ROLES } from "../utils/financeMobileService";
 import Icon from "react-native-vector-icons/MaterialCommunityIcons";
 
 export default function StaffLoginScreen({ navigation }) {
@@ -47,10 +49,15 @@ export default function StaffLoginScreen({ navigation }) {
     setLoading(true);
     try {
       const trimmedId = staffId.trim();
+      const upperId = trimmedId.toUpperCase();
 
-      // Database collection 'staffs'
-      const staffDocRef = doc(db, "staffs", trimmedId);
-      const staffSnap = await getDoc(staffDocRef);
+      // Database collection 'staffs' (supports both exact case and uppercase Web-created IDs)
+      let staffDocRef = doc(db, "staffs", upperId);
+      let staffSnap = await getDoc(staffDocRef);
+      if (!staffSnap.exists() && upperId !== trimmedId) {
+        staffDocRef = doc(db, "staffs", trimmedId);
+        staffSnap = await getDoc(staffDocRef);
+      }
 
       if (!staffSnap.exists()) {
         showAlert("Login Failed", "Invalid Staff ID. Account not found.");
@@ -60,8 +67,28 @@ export default function StaffLoginScreen({ navigation }) {
 
       const staffData = staffSnap.data();
 
-      if (staffData.password === password) {
-        const staffRole = staffData.role || "employee";
+      if (staffData.status === "inactive" || staffData.isActive === false) {
+        showAlert("Account Deactivated", "This staff account is currently inactive. Contact your Admin.");
+        setLoading(false);
+        return;
+      }
+
+      if (!isStaffActiveAndApproved(staffData)) {
+        const appSt = String(staffData.approvalStatus || "pending").toLowerCase();
+        showAlert(
+          "Approval Required",
+          appSt === "rejected"
+            ? "Access for this Finance / Accounting account was rejected."
+            : "This Finance / Accounting account is pending Admin approval."
+        );
+        setLoading(false);
+        return;
+      }
+
+      const isPwdOk = await verifyPassword(password, staffData.passwordHash, staffData.password);
+
+      if (isPwdOk) {
+        const staffRole = normalizeRole(staffData.role || "employee");
         let targetRoute = "Dashboard";
         if (staffRole === "waiter") {
           targetRoute = "WaiterOrder";
@@ -69,6 +96,8 @@ export default function StaffLoginScreen({ navigation }) {
           targetRoute = "KitchenDisplay";
         } else if (staffRole === "delivery") {
           targetRoute = "Orders";
+        } else if (staffRole === FINANCE_ROLES.FINANCE_MANAGER || staffRole === FINANCE_ROLES.ACCOUNTANT) {
+          targetRoute = "FinanceDashboard";
         }
 
         let masterUid =
@@ -84,7 +113,7 @@ export default function StaffLoginScreen({ navigation }) {
             const usersSnap = await getDocs(collection(db, "users"));
             for (const uDoc of usersSnap.docs) {
               const subStaffSnap = await getDoc(
-                doc(db, "users", uDoc.id, "staffs", trimmedId)
+                doc(db, "users", uDoc.id, "staffs", staffData.staffId || trimmedId)
               );
               if (subStaffSnap.exists()) {
                 masterUid = uDoc.id;
@@ -105,6 +134,8 @@ export default function StaffLoginScreen({ navigation }) {
           staffId: staffData.staffId || trimmedId,
           staffName: staffData.name || "Staff",
           role: staffRole,
+          approvalLimit: staffData.approvalLimit ?? 50000,
+          authorizedTerminalIds: staffData.authorizedTerminalIds || ["all"],
         });
         navigation.replace(targetRoute);
       } else {
@@ -269,7 +300,8 @@ const styles = StyleSheet.create({
   },
   card: {
     width: "100%",
-    height: "99%",
+    maxWidth: 480,
+    flex: 1,
     backgroundColor: "#ffffff",
     borderRadius: 35,
     overflow: "hidden",
@@ -395,6 +427,7 @@ const styles = StyleSheet.create({
   },
   successModalBox: {
     width: "90%",
+    maxWidth: 400,
     backgroundColor: "#fff",
     borderRadius: 24,
     padding: 24,

@@ -385,7 +385,10 @@ export default function PurchaseHistory({ appMode, navigation: propNavigation })
       {/* Main Vertical Scroll Container to prevent Bottom Nav collision in Landscape */}
       <ScrollView 
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={{ paddingBottom: isLandscape ? 120 : 135 }}
+        contentContainerStyle={[
+          { paddingBottom: isLandscape ? 120 : 135 },
+          width >= 1000 && { maxWidth: 1320, width: "100%", alignSelf: "center" },
+        ]}
       >
         {/* Top Header */}
         <View style={styles.topHeader}>
