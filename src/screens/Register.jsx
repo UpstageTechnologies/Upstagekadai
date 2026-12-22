@@ -15,7 +15,10 @@ import {
   TouchableWithoutFeedback,
   Alert,
   Image,
+  PermissionsAndroid,
+  Linking,
 } from "react-native";
+import Geolocation from "react-native-geolocation-service";
 import { auth } from "../utils/firebaseConfig";
 import Ionicons from "react-native-vector-icons/Ionicons";
 import FastImage from "react-native-fast-image";
@@ -31,6 +34,12 @@ import { useTheme } from "../theme/ThemeContext";
 import { LightTheme } from "../theme/colors";
 import useKeyboardFocusScroll from "../hooks/useKeyboardFocusScroll";
 import { setCachedShopType } from "../utils/restaurantMode";
+import {
+  reverseGeocodeCoordinates,
+  syncDetectedHierarchyWithMaster,
+  addLocationToMaster,
+  makeLocationDocId,
+} from "../services/locationService";
 
 LogBox.ignoreLogs(["VirtualizedLists should never be nested"]);
 
@@ -89,6 +98,14 @@ export default function RegisterScreen({ navigation }) {
   const [newLocationName, setNewLocationName] = useState("");
   const [addingLocation, setAddingLocation] = useState(false);
 
+  const [shopLat, setShopLat] = useState(null);
+  const [shopLon, setShopLon] = useState(null);
+  const [detectingLocation, setDetectingLocation] = useState(false);
+  const [locationDetectStatus, setLocationDetectStatus] = useState("");
+  const [locationDetectError, setLocationDetectError] = useState("");
+  const [locationDetected, setLocationDetected] = useState(false);
+  const hasAutoDetectedLocationRef = useRef(false);
+
   // Account
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -106,13 +123,7 @@ export default function RegisterScreen({ navigation }) {
 
   const db = getFirestore(auth.app);
 
-  const makeDocId = (value) => {
-    return String(value || "")
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-  };
+  const makeDocId = makeLocationDocId;
 
   const getBase64FromAsset = async (asset) => {
     if (asset.base64) {
@@ -166,11 +177,7 @@ export default function RegisterScreen({ navigation }) {
     }
   }, [db]);
 
-  useEffect(() => {
-    loadCountries();
-  }, [loadCountries]);
-
-  const loadStates = async (selectedCountryCode = countryCode) => {
+  const loadStates = useCallback(async (selectedCountryCode = countryCode) => {
     try {
       const snapshot = await getDocs(
         collection(db, "location_master", selectedCountryCode, "states")
@@ -183,7 +190,12 @@ export default function RegisterScreen({ navigation }) {
     } catch (error) {
       console.error("Load states error:", error);
     }
-  };
+  }, [countryCode, db]);
+
+  useEffect(() => {
+    loadCountries();
+    loadStates("IN");
+  }, [loadCountries, loadStates]);
 
   const loadDistricts = async (selectedState) => {
     try {
@@ -287,36 +299,14 @@ export default function RegisterScreen({ navigation }) {
         return;
       }
 
-      const response = await fetch(
-        "https://us-central1-scaner-billing.cloudfunctions.net/addLocation",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            data: {
-              type: addLocationType,
-              name: value,
-              countryCode,
-              state,
-              district,
-              city,
-            },
-          }),
-        }
-      );
-      const responseText = await response.text();
-      let responseJson;
-      try {
-        responseJson = JSON.parse(responseText);
-      } catch {
-        throw new Error("Invalid response from location service");
-      }
-      if (!response.ok) {
-        throw new Error(
-          responseJson?.error?.message ||
-            `Location service failed (${response.status})`
-        );
-      }
+      await addLocationToMaster({
+        type: addLocationType,
+        name: value,
+        countryCode,
+        state,
+        district,
+        city,
+      });
 
       if (addLocationType === "Country") {
         await loadCountries();
@@ -382,6 +372,171 @@ export default function RegisterScreen({ navigation }) {
     }
   };
 
+  // ================= AUTO-DETECT GPS LOCATION =================
+  const requestLocationPermission = useCallback(async () => {
+    if (Platform.OS === "ios") {
+      const status = await Geolocation.requestAuthorization("whenInUse");
+      if (status === "granted") return true;
+      Alert.alert(
+        "Location Permission Required",
+        "Enable Location access in Settings to auto-fill your shop address.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Open Settings", onPress: () => Linking.openSettings() },
+        ]
+      );
+      return false;
+    }
+
+    const finePermission = PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
+    const alreadyGranted = await PermissionsAndroid.check(finePermission);
+    if (alreadyGranted) return true;
+
+    const granted = await PermissionsAndroid.request(finePermission, {
+      title: "Shop Location Permission",
+      message:
+        "Allow Upstage POS to access your device location to automatically fill your shop's Country, State, District, City, and Area.",
+      buttonNeutral: "Ask Me Later",
+      buttonNegative: "Cancel",
+      buttonPositive: "Allow",
+    });
+
+    if (granted === PermissionsAndroid.RESULTS.GRANTED) {
+      return true;
+    }
+
+    if (granted === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+      Alert.alert(
+        "Location Permission Disabled",
+        "Please allow Location permission in App Settings to auto-detect your shop address.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Open Settings", onPress: () => Linking.openSettings() },
+        ]
+      );
+    }
+    return false;
+  }, []);
+
+  const getCurrentPositionAsync = useCallback(() => {
+    const requestOnce = (options) =>
+      new Promise((resolve, reject) => {
+        Geolocation.getCurrentPosition(resolve, reject, options);
+      });
+
+    return requestOnce({
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 10000,
+      showLocationDialog: true,
+      forceRequestLocation: true,
+    }).catch((err) => {
+      if (err?.code === 2 || err?.code === 3) {
+        return requestOnce({
+          enableHighAccuracy: false,
+          timeout: 12000,
+          maximumAge: 60000,
+          showLocationDialog: true,
+          forceRequestLocation: true,
+        });
+      }
+      throw err;
+    });
+  }, []);
+
+  const handleDetectCurrentLocation = useCallback(async () => {
+    if (detectingLocation) return;
+    Keyboard.dismiss();
+    setError("");
+    setLocationDetectError("");
+    setDetectingLocation(true);
+    setLocationDetectStatus("Requesting location access...");
+
+    try {
+      const hasPermission = await requestLocationPermission();
+      if (!hasPermission) {
+        setLocationDetectError(
+          "Location permission was not granted. You can still select details manually or tap Retry."
+        );
+        return;
+      }
+
+      setLocationDetectStatus("Detecting GPS coordinates...");
+      const position = await getCurrentPositionAsync();
+      const latitude = position?.coords?.latitude;
+      const longitude = position?.coords?.longitude;
+
+      if (latitude == null || longitude == null) {
+        throw new Error("Could not read GPS coordinates from device.");
+      }
+
+      setShopLat(latitude);
+      setShopLon(longitude);
+
+      setLocationDetectStatus("Fetching area, city & state details...");
+      const detected = await reverseGeocodeCoordinates(latitude, longitude);
+
+      setLocationDetectStatus("Syncing location hierarchy...");
+      const resolved = await syncDetectedHierarchyWithMaster({ db, detected });
+
+      setCountries(resolved.countries);
+      setStates(resolved.states);
+      setDistricts(resolved.districts);
+      setCities(resolved.cities);
+      setAreas(resolved.areas);
+
+      setCountry(resolved.country || "");
+      setCountryCode(resolved.countryCode || "");
+      setCountrySearch(resolved.country || "");
+
+      setState(resolved.state || "");
+      setStateSearch(resolved.state || "");
+
+      setDistrict(resolved.district || "");
+      setDistrictSearch(resolved.district || "");
+
+      setCity(resolved.city || "");
+      setCitySearch(resolved.city || "");
+
+      setArea(resolved.area || "");
+      setAreaSearch(resolved.area || "");
+
+      setShowCountryDropdown(false);
+      setShowStateDropdown(false);
+      setShowDistrictDropdown(false);
+      setShowCityDropdown(false);
+      setShowAreaDropdown(!resolved.area && resolved.areas.length > 0);
+      setLocationDetected(true);
+    } catch (locErr) {
+      let friendlyMsg = locErr?.message || "Could not detect current location.";
+      if (locErr?.code === 1) {
+        friendlyMsg = "Location permission denied. Please enable it to auto-fill.";
+      } else if (locErr?.code === 2 || locErr?.code === 5) {
+        friendlyMsg = "Please turn ON your phone's GPS / Location and tap Retry.";
+      } else if (locErr?.code === 3) {
+        friendlyMsg = "GPS timed out. Move near an open area or tap Retry.";
+      }
+      setLocationDetectError(friendlyMsg);
+    } finally {
+      setDetectingLocation(false);
+      setLocationDetectStatus("");
+    }
+  }, [db, detectingLocation, getCurrentPositionAsync, requestLocationPermission]);
+
+  useEffect(() => {
+    if (
+      currentStep === 2 &&
+      !hasAutoDetectedLocationRef.current &&
+      !state &&
+      !district &&
+      !city &&
+      !area
+    ) {
+      hasAutoDetectedLocationRef.current = true;
+      handleDetectCurrentLocation();
+    }
+  }, [area, city, currentStep, district, handleDetectCurrentLocation, state]);
+
   // ================= STEP NAVIGATION & VALIDATION =================
   const handleNextStep = () => {
     Keyboard.dismiss();
@@ -444,8 +599,8 @@ export default function RegisterScreen({ navigation }) {
         city: city.trim(),
         area: area.trim(),
         address: generatedAddress,
-        shopLat: null,
-        shopLon: null,
+        shopLat,
+        shopLon,
         deliveryScope,
         shopImage: shopImage || null,
       };
@@ -670,8 +825,120 @@ export default function RegisterScreen({ navigation }) {
                   Location Master
                 </Text>
                 <Text style={[styles.subtitle, { color: darkMode ? theme.subText : "#64748b" }]}>
-                  Select or add your shop location hierarchy
+                  Auto-detect from GPS or select your shop location
                 </Text>
+
+                {/* Auto-Detect GPS Location Card */}
+                <View
+                  style={[
+                    styles.gpsCard,
+                    {
+                      backgroundColor: locationDetected
+                        ? darkMode
+                          ? "rgba(22, 163, 74, 0.14)"
+                          : "#f0fdf4"
+                        : darkMode
+                        ? "rgba(37, 99, 235, 0.14)"
+                        : "#eff6ff",
+                      borderColor: locationDetected
+                        ? darkMode
+                          ? "#166534"
+                          : "#bbf7d0"
+                        : darkMode
+                        ? "#1e40af"
+                        : "#bfdbfe",
+                    },
+                  ]}
+                >
+                  <View style={styles.gpsHeaderRow}>
+                    <View
+                      style={[
+                        styles.gpsIconCircle,
+                        {
+                          backgroundColor: locationDetected ? "#16a34a" : "#2563eb",
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={locationDetected ? "checkmark-circle" : "locate"}
+                        size={20}
+                        color="#ffffff"
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.gpsTitle,
+                          {
+                            color: locationDetected
+                              ? darkMode
+                                ? "#86efac"
+                                : "#15803d"
+                              : darkMode
+                              ? "#93c5fd"
+                              : "#1e3a8a",
+                          },
+                        ]}
+                      >
+                        {detectingLocation
+                          ? "Detecting Location..."
+                          : locationDetected
+                          ? "Shop Location Detected"
+                          : "Use Current GPS Location"}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.gpsSubtitle,
+                          { color: darkMode ? theme.subText : "#475569" },
+                        ]}
+                        numberOfLines={2}
+                      >
+                        {detectingLocation
+                          ? locationDetectStatus || "Please wait..."
+                          : locationDetected && generatedAddress
+                          ? generatedAddress
+                          : "Automatically fills Country, State, District, City & Area"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.gpsActionBtn,
+                      {
+                        backgroundColor: locationDetected ? "#15803d" : "#2563eb",
+                        opacity: detectingLocation ? 0.75 : 1,
+                      },
+                    ]}
+                    onPress={handleDetectCurrentLocation}
+                    disabled={detectingLocation}
+                    activeOpacity={0.85}
+                  >
+                    {detectingLocation ? (
+                      <View style={styles.gpsBtnInner}>
+                        <ActivityIndicator size="small" color="#ffffff" />
+                        <Text style={styles.gpsActionBtnText}>Detecting...</Text>
+                      </View>
+                    ) : (
+                      <View style={styles.gpsBtnInner}>
+                        <Ionicons
+                          name={locationDetected ? "refresh" : "navigate"}
+                          size={16}
+                          color="#ffffff"
+                        />
+                        <Text style={styles.gpsActionBtnText}>
+                          {locationDetected
+                            ? "Re-detect Location"
+                            : "Turn On & Auto-Fill Location"}
+                        </Text>
+                      </View>
+                    )}
+                  </TouchableOpacity>
+
+                  {locationDetectError ? (
+                    <Text style={styles.gpsErrorText}>{locationDetectError}</Text>
+                  ) : null}
+                </View>
 
                 {/* Country */}
                 <Text style={[styles.sectionLabel, { color: darkMode ? theme.subText : "#475569" }]}>Country</Text>
@@ -741,6 +1008,7 @@ export default function RegisterScreen({ navigation }) {
                 <View
                   style={[
                     styles.locationSearchBox,
+                    { backgroundColor: darkMode ? theme.card : "#f8fafc", borderColor: darkMode ? theme.border : "#dbe4f0" },
                     !countryCode && { opacity: 0.5 },
                   ]}
                 >
@@ -805,6 +1073,7 @@ export default function RegisterScreen({ navigation }) {
                 <View
                   style={[
                     styles.locationSearchBox,
+                    { backgroundColor: darkMode ? theme.card : "#f8fafc", borderColor: darkMode ? theme.border : "#dbe4f0" },
                     !state && { opacity: 0.5 },
                   ]}
                 >
@@ -869,6 +1138,7 @@ export default function RegisterScreen({ navigation }) {
                 <View
                   style={[
                     styles.locationSearchBox,
+                    { backgroundColor: darkMode ? theme.card : "#f8fafc", borderColor: darkMode ? theme.border : "#dbe4f0" },
                     !district && { opacity: 0.5 },
                   ]}
                 >
@@ -929,6 +1199,7 @@ export default function RegisterScreen({ navigation }) {
                 <View
                   style={[
                     styles.locationSearchBox,
+                    { backgroundColor: darkMode ? theme.card : "#f8fafc", borderColor: darkMode ? theme.border : "#dbe4f0" },
                     !city && { opacity: 0.5 },
                   ]}
                 >
@@ -964,6 +1235,16 @@ export default function RegisterScreen({ navigation }) {
                             setArea(item.name);
                             setAreaSearch(item.name);
                             setShowAreaDropdown(false);
+                            if (countryCode && state && district && city) {
+                              addLocationToMaster({
+                                type: "Area",
+                                name: item.name,
+                                countryCode,
+                                state,
+                                district,
+                                city,
+                              }).catch(() => {});
+                            }
                           }}
                         >
                           <Text style={[styles.locationItemText, { color: darkMode ? theme.text : "#334155" }]}>
@@ -980,6 +1261,28 @@ export default function RegisterScreen({ navigation }) {
                     </TouchableOpacity>
                   </View>
                 )}
+
+                {generatedAddress ? (
+                  <View
+                    style={[
+                      styles.addressPreviewBox,
+                      {
+                        backgroundColor: darkMode ? theme.card : "#f8fafc",
+                        borderColor: darkMode ? theme.border : "#e2e8f0",
+                      },
+                    ]}
+                  >
+                    <Ionicons name="location-sharp" size={16} color="#2563eb" />
+                    <Text
+                      style={[
+                        styles.addressPreviewText,
+                        { color: darkMode ? theme.text : "#334155" },
+                      ]}
+                    >
+                      {generatedAddress}
+                    </Text>
+                  </View>
+                ) : null}
               </View>
             )}
 
@@ -1454,5 +1757,72 @@ const styles = StyleSheet.create({
   confirmAddText: {
     color: "#fff",
     fontWeight: "700",
+  },
+  gpsCard: {
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 14,
+    marginBottom: 16,
+  },
+  gpsHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    marginBottom: 12,
+  },
+  gpsIconCircle: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  gpsTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    marginBottom: 2,
+  },
+  gpsSubtitle: {
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  gpsActionBtn: {
+    borderRadius: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  gpsBtnInner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  gpsActionBtnText: {
+    color: "#ffffff",
+    fontSize: 13.5,
+    fontWeight: "700",
+  },
+  gpsErrorText: {
+    color: "#dc2626",
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 8,
+  },
+  addressPreviewBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginTop: 6,
+    marginBottom: 4,
+  },
+  addressPreviewText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "600",
   },
 });

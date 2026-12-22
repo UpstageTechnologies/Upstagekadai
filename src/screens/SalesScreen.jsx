@@ -1325,7 +1325,7 @@ function RetailSalesScreen({ navigation, route }) {
             setIsTakingPhoto(true);
             setTimeout(() => {
               launchCamera(
-                { mediaType: "photo", quality: 0.85, includeBase64: true },
+                { mediaType: "photo", maxWidth: 1280, maxHeight: 1280, quality: 0.7, includeBase64: true },
                 async (response) => {
                   setIsTakingPhoto(false);
                   if (response.didCancel || response.errorCode) {
@@ -1344,7 +1344,7 @@ function RetailSalesScreen({ navigation, route }) {
           text: "🖼️ Choose from Gallery",
           onPress: () => {
             launchImageLibrary(
-              { mediaType: "photo", quality: 0.85, includeBase64: true },
+              { mediaType: "photo", maxWidth: 1280, maxHeight: 1280, quality: 0.7, includeBase64: true },
               async (response) => {
                 if (response.didCancel || response.errorCode) return;
                 if (response.assets && response.assets.length > 0) {
@@ -1375,7 +1375,7 @@ function RetailSalesScreen({ navigation, route }) {
       if (!result.success || !result.items || result.items.length === 0) {
         setPhotoProductScanningLoading(false);
         Alert.alert(
-          "No Matching Products Found",
+          result.success ? "No Matching Products Found" : "Scan Error",
           result.error || "Could not match any products in this photo with your stored inventory. Ensure labels are visible and try again."
         );
         return;

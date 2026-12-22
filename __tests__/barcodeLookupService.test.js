@@ -1,5 +1,6 @@
 import {
   lookupProductByBarcode,
+  buildBarcodeCandidates,
   parseBarcodeListHtml,
   parseUnitAndSizeHint,
   formatPredictedProductName,
@@ -156,5 +157,127 @@ describe("Multi-API Barcode Product Lookup Service", () => {
     expect(parseUnitAndSizeHint("2.5 KG")).toEqual({ unitType: "kg", size: "2.5" });
     expect(parseUnitAndSizeHint("1 ltr")).toEqual({ unitType: "L", size: "1" });
     expect(parseUnitAndSizeHint("no unit here")).toEqual({ unitType: "", size: "" });
+  });
+
+  test("buildBarcodeCandidates normalizes UPC-A, EAN-13, and GTIN-14 variants", () => {
+    const upc = buildBarcodeCandidates("012000001291");
+    expect(upc.candidates).toContain("012000001291");
+    expect(upc.candidates).toContain("0012000001291");
+    expect(upc.gtin14).toBe("00012000001291");
+
+    const gtin14Indian = buildBarcodeCandidates("08901491101837");
+    expect(gtin14Indian.candidates).toContain("8901491101837");
+    expect(gtin14Indian.isIndian).toBe(true);
+  });
+
+  test("Resolves product via GTINSearch (14-digit GTIN) with brand, size, category, and image", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (url.includes("gtinsearch.org/api/items/00016000275287")) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              gtin14: "00016000275287",
+              name: "Cheerios",
+              brand_name: "General Mills",
+              size: "18 oz",
+              category_name: "Breakfast Cereals",
+              images: [{ url: "http://cdn.gtinsearch.org/cheerios.jpg" }],
+            },
+          ],
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const res = await lookupProductByBarcode("016000275287");
+    expect(res.found).toBe(true);
+    expect(res.name).toBe("Cheerios");
+    expect(res.brand).toBe("General Mills");
+    expect(res.subName).toBe("18 oz");
+    expect(res.category).toBe("Breakfast Cereals");
+    expect(res.images).toEqual(["https://cdn.gtinsearch.org/cheerios.jpg"]);
+    expect(res.sources).toContain("GTINSearch");
+  });
+
+  test("Resolves ISBN book via Open Library when Google Books misses", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (url.includes("openlibrary.org/api/books")) {
+        return {
+          ok: true,
+          json: async () => ({
+            "ISBN:9780140328721": {
+              title: "Fantastic Mr. Fox",
+              publishers: [{ name: "Puffin Books" }],
+              subjects: [{ name: "Fiction" }],
+              cover: { medium: "https://covers.openlibrary.org/b/id/123-M.jpg" },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const res = await lookupProductByBarcode("9780140328721");
+    expect(res.found).toBe(true);
+    expect(res.name).toBe("Fantastic Mr. Fox");
+    expect(res.brand).toBe("Puffin Books");
+    expect(res.category).toBe("Books > Fiction");
+    expect(res.images).toEqual(["https://covers.openlibrary.org/b/id/123-M.jpg"]);
+    expect(res.sources).toContain("Open Library");
+  });
+
+  test("Resolves OTC pharmacy barcode via openFDA Drug Label API", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (url.includes("api.fda.gov/drug/label.json")) {
+        return {
+          ok: true,
+          json: async () => ({
+            results: [
+              {
+                openfda: {
+                  brand_name: ["TYLENOL EXTRA STRENGTH"],
+                  manufacturer_name: ["JOHNSON & JOHNSON"],
+                  route: ["ORAL"],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const res = await lookupProductByBarcode("300450449101");
+    expect(res.found).toBe(true);
+    expect(res.name).toBe("Tylenol Extra Strength");
+    expect(res.brand).toBe("Johnson & Johnson");
+    expect(res.category).toBe("Pharmacy > Medicine");
+    expect(res.sources).toContain("openFDA");
+  });
+
+  test("Extracts clean category from Open Food Facts tags", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (url.includes("world.openbeautyfacts.org/api/v2/product/8901030865275")) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 1,
+            product: {
+              product_name: "Dove Cream Beauty Bar",
+              brands: "Dove",
+              quantity: "100 g",
+              categories_tags: ["en:hygiene", "en:personal-care", "en:soaps"],
+              image_front_url: "https://images.openbeautyfacts.org/dove.jpg",
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const res = await lookupProductByBarcode("8901030865275");
+    expect(res.found).toBe(true);
+    expect(res.category).toBe("hygiene > personal care > soaps");
   });
 });

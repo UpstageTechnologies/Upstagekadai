@@ -359,5 +359,25 @@ describe('HSN Code and Classification Service Tests', () => {
       expect(extractSubcategoryItemsFromDescription('')).toEqual([]);
     });
   });
+
+  describe('9. Barcode API Category Hint Resolution', () => {
+    test('Uses apiCategory to classify brand-only products into the right new category instead of General', async () => {
+      const soapRes = await resolveOrCreateHSN({
+        productName: 'Dove Bar',
+        brand: 'Dove',
+        apiCategory: 'hygiene > personal care > soaps',
+      });
+      expect(soapRes.mainCategory).toBe('Personal Care');
+      expect(soapRes.subcategory).toBe('Soaps');
+
+      const petRes = await resolveOrCreateHSN({
+        productName: 'Whiskas Ocean',
+        brand: 'Whiskas',
+        apiCategory: 'Pet Food > Cat Food',
+      });
+      expect(petRes.mainCategory).toBe('Pet Food');
+      expect(petRes.subcategory).toBe('Cat Food');
+    });
+  });
 });
 

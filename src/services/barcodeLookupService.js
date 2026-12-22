@@ -2,11 +2,13 @@
  * Multi-source Barcode Product Lookup Service
  *
  * Queries all supported free/public barcode databases in parallel and merges
- * the best product name, brand, variant/size, and product images so retail,
- * grocery, cosmetics, pet, book, and Indian (890...) barcodes resolve reliably.
+ * the best product name, brand, variant/size, category, and product images so
+ * retail, grocery, cosmetics, pharmacy, pet, book, and Indian (890...) barcodes
+ * resolve reliably.
  */
 
-const DEFAULT_TIMEOUT_MS = 4500;
+const DEFAULT_TIMEOUT_MS = 6000;
+const APP_USER_AGENT = "UpstageKadaiPOS/1.0 (https://upstagekadai.app)";
 
 const fetchWithTimeout = async (url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) => {
   const controller = new AbortController();
@@ -29,7 +31,12 @@ const fetchWithTimeout = async (url, options = {}, timeoutMs = DEFAULT_TIMEOUT_M
 const fetchJsonWithTimeout = async (url, timeoutMs = DEFAULT_TIMEOUT_MS) => {
   const res = await fetchWithTimeout(
     url,
-    { headers: { Accept: "application/json" } },
+    {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": APP_USER_AGENT,
+      },
+    },
     timeoutMs
   );
   return res.json();
@@ -128,10 +135,83 @@ export const parseUnitAndSizeHint = (rawText) => {
 };
 
 /**
+ * Builds normalized barcode variants (raw, UPC-A <-> EAN-13, GTIN-14) so
+ * products stored with or without leading zeros match reliably across APIs.
+ */
+export const buildBarcodeCandidates = (rawCode) => {
+  const code = cleanText(String(rawCode || ""));
+  if (!code) return { primary: "", candidates: [], gtin14: "", isIndian: false, isIsbn: false };
+
+  const digitsOnly = code.replace(/[\s-]/g, "");
+  const isNumeric = /^\d+$/.test(digitsOnly);
+  const candidateSet = new Set([code]);
+
+  if (isNumeric) {
+    candidateSet.add(digitsOnly);
+    if (digitsOnly.length === 14 && digitsOnly.startsWith("0")) {
+      const ean13 = digitsOnly.slice(1);
+      candidateSet.add(ean13);
+      if (ean13.startsWith("0")) {
+        candidateSet.add(ean13.slice(1));
+      }
+    } else if (digitsOnly.length === 13 && digitsOnly.startsWith("0")) {
+      candidateSet.add(digitsOnly.slice(1));
+    } else if (digitsOnly.length === 12) {
+      candidateSet.add(`0${digitsOnly}`);
+    }
+  }
+
+  const candidates = Array.from(candidateSet);
+  const gtin14 = isNumeric && digitsOnly.length <= 14 ? digitsOnly.padStart(14, "0") : "";
+  const isIndian = candidates.some((c) => c.startsWith("890"));
+  const isIsbn = candidates.some(
+    (c) => c.startsWith("978") || c.startsWith("979") || /^\d{9}[\dX]$/i.test(c)
+  );
+
+  return { primary: code, candidates, gtin14, isIndian, isIsbn };
+};
+
+const cleanCategoryString = (rawCategory) => {
+  if (!rawCategory) return "";
+  const raw = Array.isArray(rawCategory) ? rawCategory.join(", ") : String(rawCategory);
+  return raw
+    .split(/[>,|]/)
+    .map((part) =>
+      part
+        .trim()
+        .replace(/^[a-z]{2}:/i, "")
+        .replace(/[-_]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter((part) => part.length >= 2 && !["undefined", "null", "none", "n/a"].includes(part.toLowerCase()))
+    .join(" > ");
+};
+
+const extractOpenFactsCategory = (product) => {
+  if (!product || typeof product !== "object") return "";
+  if (cleanText(product.categories)) {
+    return cleanCategoryString(product.categories);
+  }
+  const tags = Array.isArray(product.categories_tags)
+    ? product.categories_tags
+    : Array.isArray(product.categories_hierarchy)
+      ? product.categories_hierarchy
+      : [];
+  const englishTags = tags.filter((t) => typeof t === "string" && t.startsWith("en:"));
+  const chosen = englishTags.length > 0 ? englishTags : tags;
+  // Take the most specific last 3 tags if very deep
+  return cleanCategoryString(chosen.slice(-3));
+};
+
+/**
  * Adapter 1: Google Books API (ISBN-10 / ISBN-13)
  */
-const lookupGoogleBooks = async (code) => {
-  const isIsbn = code.startsWith("978") || code.startsWith("979") || /^\d{9}[\dX]$/i.test(code);
+const lookupGoogleBooks = async (code, isIsbnHint = null) => {
+  const isIsbn =
+    isIsbnHint !== null
+      ? isIsbnHint
+      : code.startsWith("978") || code.startsWith("979") || /^\d{9}[\dX]$/i.test(code);
   if (!isIsbn) return null;
 
   const data = await fetchJsonWithTimeout(
@@ -141,87 +221,187 @@ const lookupGoogleBooks = async (code) => {
 
   const info = data.items[0]?.volumeInfo || {};
   const authors = Array.isArray(info.authors) ? info.authors.join(", ") : "";
-  const category = Array.isArray(info.categories) ? info.categories[0] : "";
+  const category = Array.isArray(info.categories) ? cleanCategoryString(info.categories[0]) : "";
 
   return {
     source: "Google Books",
     name: pickFirstNonEmpty(info.title),
     brand: pickFirstNonEmpty(info.publisher, authors),
     subName: pickFirstNonEmpty(info.subtitle, category),
+    category: category ? `Books > ${category}` : "Books",
     images: sanitizeImageUrls([info.imageLinks?.thumbnail, info.imageLinks?.smallThumbnail]),
   };
 };
 
 /**
- * Adapter 2-6: Open Food Facts Ecosystem (Food, India Food, Products, Beauty, Pet Food)
+ * Adapter 2: Open Library Books API (ISBN-10 / ISBN-13 fallback)
  */
-const lookupOpenFactsApi = async (code, host, sourceLabel) => {
-  const data = await fetchJsonWithTimeout(
-    `https://${host}/api/v2/product/${encodeURIComponent(code)}.json`
-  );
-  if (data?.status !== 1 || !data?.product) return null;
+const lookupOpenLibrary = async (code, isIsbnHint = null) => {
+  const isIsbn =
+    isIsbnHint !== null
+      ? isIsbnHint
+      : code.startsWith("978") || code.startsWith("979") || /^\d{9}[\dX]$/i.test(code);
+  if (!isIsbn) return null;
 
-  const p = data.product;
+  const bibKey = `ISBN:${code}`;
+  const data = await fetchJsonWithTimeout(
+    `https://openlibrary.org/api/books?bibkeys=${encodeURIComponent(bibKey)}&format=json&jscmd=data`
+  );
+  const info = data?.[bibKey];
+  if (!info || typeof info !== "object") return null;
+
+  const publisher = Array.isArray(info.publishers) ? info.publishers[0]?.name : "";
+  const author = Array.isArray(info.authors) ? info.authors.map((a) => a?.name).filter(Boolean).join(", ") : "";
+  const subject = Array.isArray(info.subjects) ? info.subjects[0]?.name : "";
+  const category = subject ? `Books > ${cleanCategoryString(subject)}` : "Books";
+
+  return {
+    source: "Open Library",
+    name: pickFirstNonEmpty(info.title),
+    brand: pickFirstNonEmpty(publisher, author),
+    subName: pickFirstNonEmpty(info.subtitle, cleanCategoryString(subject)),
+    category,
+    images: sanitizeImageUrls([info.cover?.large, info.cover?.medium, info.cover?.small]),
+  };
+};
+
+/**
+ * Adapters 3-7: Open Food Facts Ecosystem (Food, India Food, Products, Beauty, Pet Food)
+ */
+const lookupOpenFactsApi = async (candidates, host, sourceLabel) => {
+  const codes = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of codes.slice(0, 2)) {
+    let data = null;
+    try {
+      data = await fetchJsonWithTimeout(
+        `https://${host}/api/v2/product/${encodeURIComponent(candidate)}.json`
+      );
+    } catch {
+      continue;
+    }
+    if (data?.status !== 1 || !data?.product) continue;
+
+    const p = data.product;
+    const name = pickFirstNonEmpty(
+      p.product_name,
+      p.product_name_en,
+      p.product_name_in,
+      p.generic_name,
+      p.abbreviated_product_name
+    );
+    const brand = pickFirstNonEmpty(p.brands, p.brand_owner);
+    const category = extractOpenFactsCategory(p);
+    const subName = pickFirstNonEmpty(p.quantity, p.generic_name, category);
+    const images = sanitizeImageUrls([
+      p.image_front_url,
+      p.image_front_small_url,
+      p.image_front_thumb_url,
+      p.image_url,
+      p.image_small_url,
+      p.image_thumb_url,
+      p.image_packaging_url,
+      p.selected_images?.front?.display?.en,
+      p.selected_images?.front?.display?.in,
+      p.selected_images?.front?.display?.fr,
+    ]);
+
+    if (!name && !brand && images.length === 0) continue;
+    return { source: sourceLabel, name, brand, subName, category, images };
+  }
+  return null;
+};
+
+/**
+ * Adapter 8: UPCitemdb Trial API (General Retail UPC/EAN/GTIN)
+ */
+const lookupUpcItemDb = async (candidates) => {
+  const codes = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of codes.slice(0, 2)) {
+    let data = null;
+    try {
+      data = await fetchJsonWithTimeout(
+        `https://api.upcitemdb.com/prod/trial/lookup?upc=${encodeURIComponent(candidate)}`
+      );
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(data?.items) || data.items.length === 0) continue;
+
+    const item = data.items[0] || {};
+    const name = pickFirstNonEmpty(item.title);
+    const brand = pickFirstNonEmpty(item.brand);
+    const category = cleanCategoryString(item.category);
+    const subName = pickFirstNonEmpty(item.size, item.weight, item.model, category);
+    const images = sanitizeImageUrls(item.images);
+
+    if (!name && !brand && images.length === 0) continue;
+    return { source: "UPCitemdb", name, brand, subName, category, images };
+  }
+  return null;
+};
+
+/**
+ * Adapter 9: GTINSearch (Open GTIN-14 / Datakick Database)
+ */
+const lookupGtinSearch = async (gtin14, fallbackCode = "") => {
+  const lookupKey = gtin14 || fallbackCode;
+  if (!lookupKey) return null;
+
+  const data = await fetchJsonWithTimeout(
+    `https://www.gtinsearch.org/api/items/${encodeURIComponent(lookupKey)}`
+  );
+  const item = Array.isArray(data) ? data[0] : data;
+  if (!item || typeof item !== "object") return null;
+
+  const name = pickFirstNonEmpty(item.name, item.product_name, item.title);
+  const brand = pickFirstNonEmpty(item.brand_name, item.brand);
+  const category = cleanCategoryString(item.category_name || item.category);
+  const subName = pickFirstNonEmpty(item.size, item.weight, category);
+  const rawImages = Array.isArray(item.images)
+    ? item.images.map((img) => (typeof img === "string" ? img : img?.url || img?.thumb))
+    : [];
+  const images = sanitizeImageUrls(rawImages);
+
+  if (!name && !brand && images.length === 0) return null;
+  return { source: "GTINSearch", name, brand, subName, category, images };
+};
+
+/**
+ * Adapter 10: openFDA Drug Label API (OTC Medicines & Pharmacy UPCs)
+ */
+const lookupOpenFda = async (candidates) => {
+  const codes = (Array.isArray(candidates) ? candidates : [candidates]).filter((c) => /^\d{8,14}$/.test(c));
+  if (codes.length === 0) return null;
+
+  const searchExpr = codes.slice(0, 3).map((c) => `openfda.upc:${encodeURIComponent(c)}`).join("+OR+");
+  const data = await fetchJsonWithTimeout(
+    `https://api.fda.gov/drug/label.json?search=${searchExpr}&limit=1`
+  );
+  const entry = data?.results?.[0];
+  if (!entry) return null;
+
+  const openfda = entry.openfda || {};
   const name = pickFirstNonEmpty(
-    p.product_name,
-    p.product_name_en,
-    p.product_name_in,
-    p.generic_name,
-    p.abbreviated_product_name
+    Array.isArray(openfda.brand_name) ? openfda.brand_name[0] : "",
+    Array.isArray(openfda.generic_name) ? openfda.generic_name[0] : ""
   );
-  const brand = pickFirstNonEmpty(p.brands, p.brand_owner);
-  const subName = pickFirstNonEmpty(p.quantity, p.generic_name, p.categories);
-  const images = sanitizeImageUrls([
-    p.image_front_url,
-    p.image_front_small_url,
-    p.image_front_thumb_url,
-    p.image_url,
-    p.image_small_url,
-    p.image_thumb_url,
-    p.image_packaging_url,
-    p.selected_images?.front?.display?.en,
-    p.selected_images?.front?.display?.in,
-    p.selected_images?.front?.display?.fr,
-  ]);
-
-  if (!name && !brand && images.length === 0) return null;
-  return { source: sourceLabel, name, brand, subName, images };
-};
-
-/**
- * Adapter 7: UPCitemdb Trial API (General Retail UPC/EAN/GTIN)
- */
-const lookupUpcItemDb = async (code) => {
-  const data = await fetchJsonWithTimeout(
-    `https://api.upcitemdb.com/prod/trial/lookup?upc=${encodeURIComponent(code)}`
+  const brand = pickFirstNonEmpty(
+    Array.isArray(openfda.manufacturer_name) ? openfda.manufacturer_name[0] : ""
   );
-  if (!Array.isArray(data?.items) || data.items.length === 0) return null;
-
-  const item = data.items[0] || {};
-  const name = pickFirstNonEmpty(item.title);
-  const brand = pickFirstNonEmpty(item.brand);
-  const subName = pickFirstNonEmpty(item.size, item.weight, item.model, item.category);
-  const images = sanitizeImageUrls(item.images);
-
-  if (!name && !brand && images.length === 0) return null;
-  return { source: "UPCitemdb", name, brand, subName, images };
-};
-
-/**
- * Adapter 8: Brocade.io Open GTIN/EAN Database
- */
-const lookupBrocade = async (code) => {
-  const data = await fetchJsonWithTimeout(
-    `https://www.brocade.io/api/items/${encodeURIComponent(code)}`
+  const routeOrForm = pickFirstNonEmpty(
+    Array.isArray(openfda.route) ? openfda.route[0] : "",
+    Array.isArray(openfda.product_type) ? openfda.product_type[0] : ""
   );
-  if (!data || typeof data !== "object") return null;
-
-  const name = pickFirstNonEmpty(data.name, data.product_name);
-  const brand = pickFirstNonEmpty(data.brand_name, data.brand);
-  const subName = pickFirstNonEmpty(data.size, data.weight, data.category_name);
 
   if (!name && !brand) return null;
-  return { source: "Brocade", name, brand, subName, images: [] };
+  return {
+    source: "openFDA",
+    name: formatReadableProductName(name),
+    brand: formatReadableProductName(brand),
+    subName: formatReadableProductName(routeOrForm),
+    category: "Pharmacy > Medicine",
+    images: [],
+  };
 };
 
 /**
@@ -306,13 +486,23 @@ export const parseBarcodeListHtml = (html, barcode) => {
 };
 
 /**
- * Adapter 9: Barcode-List Public Retail & GS1 India (890...) Lookup
+ * Adapter 11: Barcode-List Public Retail & GS1 India (890...) Lookup
  */
-const lookupBarcodeList = async (code) => {
-  const html = await fetchTextWithTimeout(
-    `https://barcode-list.com/barcode/EN/Search.htm?barcode=${encodeURIComponent(code)}`
-  );
-  return parseBarcodeListHtml(html, code);
+const lookupBarcodeList = async (candidates) => {
+  const codes = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of codes.slice(0, 2)) {
+    let html = "";
+    try {
+      html = await fetchTextWithTimeout(
+        `https://barcode-list.com/barcode/EN/Search.htm?barcode=${encodeURIComponent(candidate)}`
+      );
+    } catch {
+      continue;
+    }
+    const parsed = parseBarcodeListHtml(html, candidate);
+    if (parsed) return parsed;
+  }
+  return null;
 };
 
 /**
@@ -338,38 +528,34 @@ const lookupFallbackImagesByName = async (productName, brandName = "") => {
     return queryWords.some((w) => lower.includes(w));
   };
 
+  const extractOpenFactsSearchImages = (data) => {
+    const urls = [];
+    if (Array.isArray(data?.products)) {
+      for (const p of data.products) {
+        if (hasWordOverlap(p.product_name || p.brands || "")) {
+          urls.push(p.image_front_url, p.image_url, p.selected_images?.front?.display?.en);
+        }
+      }
+    }
+    return sanitizeImageUrls(urls);
+  };
+
   const imageSearchTasks = [
     fetchJsonWithTimeout(
       `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=5`,
-      3500
-    ).then((data) => {
-      const urls = [];
-      if (Array.isArray(data?.products)) {
-        for (const p of data.products) {
-          if (hasWordOverlap(p.product_name || p.brands || "")) {
-            urls.push(p.image_front_url, p.image_url, p.selected_images?.front?.display?.en);
-          }
-        }
-      }
-      return sanitizeImageUrls(urls);
-    }),
+      4000
+    ).then(extractOpenFactsSearchImages),
     fetchJsonWithTimeout(
       `https://world.openproductsfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=5`,
-      3500
-    ).then((data) => {
-      const urls = [];
-      if (Array.isArray(data?.products)) {
-        for (const p of data.products) {
-          if (hasWordOverlap(p.product_name || p.brands || "")) {
-            urls.push(p.image_front_url, p.image_url, p.selected_images?.front?.display?.en);
-          }
-        }
-      }
-      return sanitizeImageUrls(urls);
-    }),
+      4000
+    ).then(extractOpenFactsSearchImages),
+    fetchJsonWithTimeout(
+      `https://world.openbeautyfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=5`,
+      4000
+    ).then(extractOpenFactsSearchImages),
     fetchJsonWithTimeout(
       `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url|thumburl&iiurlwidth=600&format=json&origin=*`,
-      3500
+      4000
     ).then((data) => {
       const urls = [];
       if (data?.query?.pages) {
@@ -415,8 +601,7 @@ export const formatPredictedProductName = (name, subName = "") => {
  * Queries all barcode prediction APIs in parallel and merges the best details.
  *
  * @param {string} rawCode
- * @param {{ skipNetworkIfFound?: boolean, existing?: object }} [options]
- * @returns {Promise<{ found: boolean, name: string, brand: string, subName: string, images: string[], unitType: string, size: string, sources: string[] }>}
+ * @returns {Promise<{ found: boolean, name: string, brand: string, subName: string, category: string, images: string[], unitType: string, size: string, sources: string[] }>}
  */
 export const lookupProductByBarcode = async (rawCode) => {
   const code = cleanText(String(rawCode || ""));
@@ -426,6 +611,7 @@ export const lookupProductByBarcode = async (rawCode) => {
       name: "",
       brand: "",
       subName: "",
+      category: "",
       images: [],
       unitType: "",
       size: "",
@@ -433,30 +619,36 @@ export const lookupProductByBarcode = async (rawCode) => {
     };
   }
 
+  const { candidates, gtin14, isIndian, isIsbn } = buildBarcodeCandidates(code);
+
   const adapters = [
-    lookupGoogleBooks(code),
-    lookupOpenFactsApi(code, "world.openfoodfacts.org", "Open Food Facts"),
-    lookupOpenFactsApi(code, "world.openproductsfacts.org", "Open Products Facts"),
-    lookupOpenFactsApi(code, "world.openbeautyfacts.org", "Open Beauty Facts"),
-    lookupOpenFactsApi(code, "world.openpetfoodfacts.org", "Open Pet Food Facts"),
-    lookupUpcItemDb(code),
-    lookupBrocade(code),
-    lookupBarcodeList(code),
+    lookupGoogleBooks(code, isIsbn),
+    lookupOpenFactsApi(candidates, "world.openfoodfacts.org", "Open Food Facts"),
   ];
 
-  if (code.startsWith("890")) {
-    adapters.splice(
-      2,
-      0,
-      lookupOpenFactsApi(code, "in.openfoodfacts.org", "Open Food Facts India")
+  if (isIndian) {
+    adapters.push(
+      lookupOpenFactsApi(candidates, "in.openfoodfacts.org", "Open Food Facts India")
     );
   }
+
+  adapters.push(
+    lookupOpenFactsApi(candidates, "world.openproductsfacts.org", "Open Products Facts"),
+    lookupOpenFactsApi(candidates, "world.openbeautyfacts.org", "Open Beauty Facts"),
+    lookupOpenFactsApi(candidates, "world.openpetfoodfacts.org", "Open Pet Food Facts"),
+    lookupUpcItemDb(candidates),
+    lookupGtinSearch(gtin14, code),
+    lookupOpenFda(candidates),
+    lookupBarcodeList(candidates),
+    lookupOpenLibrary(code, isIsbn)
+  );
 
   const results = await Promise.allSettled(adapters);
 
   let name = "";
   let brand = "";
   let subName = "";
+  let category = "";
   const images = [];
   const sources = [];
 
@@ -467,6 +659,7 @@ export const lookupProductByBarcode = async (rawCode) => {
     if (!name && item.name) name = item.name;
     if (!brand && item.brand) brand = item.brand;
     if (!subName && item.subName) subName = item.subName;
+    if (!category && item.category) category = item.category;
     if (Array.isArray(item.images) && item.images.length > 0) {
       images.push(...item.images);
     }
@@ -488,6 +681,7 @@ export const lookupProductByBarcode = async (rawCode) => {
     name,
     brand,
     subName,
+    category,
     images: uniqueImages,
     unitType: unitHint.unitType,
     size: unitHint.size,

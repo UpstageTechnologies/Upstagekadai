@@ -306,6 +306,10 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
   const prevMainCatForSubRef = useRef("");
   const syncedHsnDescKeysRef = useRef(new Set());
   const hsnSubcatSyncInFlightRef = useRef(new Map());
+  const hsnMainCatSyncInFlightRef = useRef(new Map());
+  const predictApiCategoryRef = useRef("");
+  const mainCategoriesRef = useRef([]);
+  mainCategoriesRef.current = mainCategories;
  
   const [editBrand, setEditBrand] = useState("");
   const [editImage, setEditImage] = useState("");
@@ -925,69 +929,130 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
    * Automatically find or create Main Category and Subcategory in Firestore
    * from an HSN resolution result, without overriding manual user selections.
    */
-  const ensureCategoryAndSubcategoryFromHsn = async (resolved, { forceSubcategory = false } = {}) => {
+  const ensureCategoryAndSubcategoryFromHsn = async (
+    resolved,
+    { forceMainCategory = false, forceSubcategory = false } = {}
+  ) => {
     if (!resolved) return { mainCategoryId: selectedMainCategory, mainCategoryName: "", subcategoryId: selectedSubcategory, subcategoryName: "" };
     const targetMainName = (resolved.mainCategory || "").trim();
     const targetSubName = (resolved.subcategory || resolved.mainCategory || "").trim();
 
     let mainCatId = selectedMainCategory || "";
     let mainCatName = "";
+    let mainCategoryChanged = false;
 
+    const currentMainList = mainCategoriesRef.current.length > 0 ? mainCategoriesRef.current : mainCategories;
     if (mainCatId) {
-      const currentCat = mainCategories.find(c => c.id === mainCatId);
+      const currentCat = currentMainList.find(c => c.id === mainCatId);
       mainCatName = currentCat?.name || currentCat?.categoryName || "";
     }
 
     try {
-      // 1. Auto-select or create Main Category if not already selected by user
-      if (!mainCatId && !isMainCategoryManuallySelectedRef.current && targetMainName) {
-        const normMain = normalizeCatName(targetMainName);
-        const normFull = normalizeCatName(resolved.category || resolved.fullCategory || "");
-        let matchedCat = mainCategories.find(c => {
-          const cNorm = normalizeCatName(c.name || c.categoryName);
-          return cNorm === normMain || (normFull && cNorm === normFull);
-        });
+      // 1. Auto-select or create Main Category if not manually selected by user
+      const normMain = normalizeCatName(targetMainName);
+      const normCurrentMain = normalizeCatName(mainCatName);
+      const isTargetMainSpecific = Boolean(normMain && normMain !== "general");
+      const isCurrentMainGeneric = !mainCatId || normCurrentMain === "general";
+      const shouldResolveMain = Boolean(
+        !isMainCategoryManuallySelectedRef.current &&
+        targetMainName &&
+        (!mainCatId ||
+          (forceMainCategory && isTargetMainSpecific && normCurrentMain !== normMain) ||
+          (isCurrentMainGeneric && isTargetMainSpecific))
+      );
 
-        if (!matchedCat) {
-          const catsSnapshot = await getDocs(collection(db, "categories"));
-          const remoteDocs = catsSnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-          matchedCat = remoteDocs.find(c => {
-            const cNorm = normalizeCatName(c.name || c.categoryName);
-            return cNorm === normMain || (normFull && cNorm === normFull);
-          });
-          if (matchedCat) {
-            setMainCategories(current => current.some(c => c.id === matchedCat.id) ? current : [...current, matchedCat]);
+      if (shouldResolveMain) {
+        const previousMainCatId = mainCatId;
+        const priorMainSync = hsnMainCatSyncInFlightRef.current.get(normMain);
+        if (priorMainSync) {
+          try {
+            const existingResolved = await priorMainSync;
+            if (existingResolved?.id) {
+              mainCatId = existingResolved.id;
+              mainCatName = existingResolved.name || targetMainName;
+            }
+          } catch {
+            // Continue with fresh resolution below
+          }
+        } else {
+          const resolveMain = async () => {
+            const latestList = mainCategoriesRef.current.length > 0 ? mainCategoriesRef.current : mainCategories;
+            let matchedCat = latestList.find(c => normalizeCatName(c.name || c.categoryName) === normMain);
+
+            if (!matchedCat) {
+              const catsSnapshot = await getDocs(collection(db, "categories"));
+              const remoteDocs = catsSnapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+              matchedCat = remoteDocs.find(c => normalizeCatName(c.name || c.categoryName) === normMain);
+              if (matchedCat) {
+                const updated = latestList.some(c => c.id === matchedCat.id)
+                  ? latestList
+                  : [...latestList, matchedCat];
+                mainCategoriesRef.current = updated;
+                setMainCategories(current => current.some(c => c.id === matchedCat.id) ? current : [...current, matchedCat]);
+              }
+            }
+
+            if (matchedCat) {
+              return {
+                id: matchedCat.id,
+                name: matchedCat.name || matchedCat.categoryName || targetMainName,
+              };
+            }
+
+            if (auth.currentUser) {
+              const createdCat = await addDoc(collection(db, "categories"), {
+                name: targetMainName,
+                createdAt: serverTimestamp(),
+              });
+              const newEntry = { id: createdCat.id, name: targetMainName };
+              mainCategoriesRef.current = mainCategoriesRef.current.some(c => c.id === createdCat.id)
+                ? mainCategoriesRef.current
+                : [...mainCategoriesRef.current, newEntry];
+              setMainCategories(current => current.some(c => c.id === createdCat.id) ? current : [...current, newEntry]);
+              return newEntry;
+            }
+
+            return null;
+          };
+
+          const mainPromise = resolveMain();
+          hsnMainCatSyncInFlightRef.current.set(normMain, mainPromise);
+          try {
+            const resolvedMain = await mainPromise;
+            if (resolvedMain?.id) {
+              mainCatId = resolvedMain.id;
+              mainCatName = resolvedMain.name || targetMainName;
+            }
+          } finally {
+            if (hsnMainCatSyncInFlightRef.current.get(normMain) === mainPromise) {
+              hsnMainCatSyncInFlightRef.current.delete(normMain);
+            }
           }
         }
 
-        if (matchedCat) {
-          mainCatId = matchedCat.id;
-          mainCatName = matchedCat.name || matchedCat.categoryName || targetMainName;
-        } else if (auth.currentUser) {
-          const createdCat = await addDoc(collection(db, "categories"), {
-            name: targetMainName,
-            createdAt: serverTimestamp(),
-          });
-          mainCatId = createdCat.id;
-          mainCatName = targetMainName;
-          setMainCategories(current => current.some(c => c.id === mainCatId) ? current : [...current, { id: mainCatId, name: mainCatName }]);
-        }
-
         if (mainCatId) {
+          if (previousMainCatId && previousMainCatId !== mainCatId) {
+            mainCategoryChanged = true;
+          } else if (!previousMainCatId) {
+            mainCategoryChanged = true;
+          }
           setSelectedMainCategory(mainCatId);
         }
       }
 
       // 2. Auto-select or create Subcategory & HSN description subcategories under the active Main Category
-      let subId = selectedSubcategory || "";
+      let subId = mainCategoryChanged ? "" : (selectedSubcategory || "");
       let subName = "";
-      if (subId) {
+      if (mainCategoryChanged) {
+        isSubcategoryManuallySelectedRef.current = false;
+        setSelectedSubcategory("");
+      } else if (subId) {
         const currentSub = sharedSubcategories.find(s => s.id === subId);
         subName = currentSub?.name || currentSub?.categoryName || "";
       }
 
       const shouldResolveSub = Boolean(
-        mainCatId && targetSubName && (!subId || (forceSubcategory && !isSubcategoryManuallySelectedRef.current))
+        mainCatId && targetSubName && (mainCategoryChanged || !subId || (forceSubcategory && !isSubcategoryManuallySelectedRef.current))
       );
       const descSubItems =
         !isRestaurantPurchase && resolved.description
@@ -1303,6 +1368,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
       let fetchedDescription = "";
       let fetchedHsnCategory = "";
       let fetchedHsnKeywords = [];
+      let fetchedApiCategory = "";
 
       if (user && inventoryRef) {
         const q = query(inventoryRef, where("barcode", "==", code));
@@ -1358,6 +1424,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
             fetchedName = setIfMissing(fetchedName, predicted.name);
             fetchedBrand = setIfMissing(fetchedBrand, predicted.brand);
             fetchedSub = setIfMissing(fetchedSub, predicted.subName);
+            fetchedApiCategory = setIfMissing(fetchedApiCategory, predicted.category);
             addImages(predicted.images);
             if ((!fetchedUnitType || fetchedUnitType === "Qty") && predicted.unitType) {
               fetchedUnitType = predicted.unitType;
@@ -1371,13 +1438,14 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
         }
       }
 
-      if (!fetchedHsnCode && !isRestaurantPurchase && (fetchedName || fetchedBrand)) {
+      if (!fetchedHsnCode && !isRestaurantPurchase && (fetchedName || fetchedBrand || fetchedApiCategory)) {
         try {
           const resolvedHsn = await resolveOrCreateHSN({
             category: fetchedCategoryName !== "General" ? fetchedCategoryName : "",
             subcategory: fetchedSubcategoryName,
             brand: fetchedBrand,
             productName: fetchedName,
+            apiCategory: fetchedApiCategory,
           });
           if (resolvedHsn?.hsnCode) {
             fetchedHsnCode = resolvedHsn.hsnCode;
@@ -1385,6 +1453,13 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
             fetchedHsnCategory = setIfMissing(fetchedHsnCategory, resolvedHsn.category);
             if (fetchedHsnKeywords.length === 0 && Array.isArray(resolvedHsn.keywords)) {
               fetchedHsnKeywords = resolvedHsn.keywords;
+            }
+            if (!fetchedCategoryId && resolvedHsn.mainCategory && fetchedCategoryName === "General") {
+              fetchedCategoryName = resolvedHsn.mainCategory;
+              fetchedCategory = resolvedHsn.mainCategory;
+            }
+            if (!fetchedSubcategoryId && resolvedHsn.subcategory && !fetchedSubcategoryName) {
+              fetchedSubcategoryName = resolvedHsn.subcategory;
             }
           }
         } catch (e) {
@@ -1414,6 +1489,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
         categoryName: fetchedCategoryName,
         subcategoryId: fetchedSubcategoryId,
         subcategoryName: fetchedSubcategoryName,
+        apiCategory: fetchedApiCategory,
         unitType: fetchedUnitType,
         size: fetchedSize,
         hsnCode: fetchedHsnCode,
@@ -1784,7 +1860,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
             setIsTakingPhoto(true);
             setTimeout(() => {
               launchCamera(
-                { mediaType: "photo", quality: 0.85, includeBase64: true },
+                { mediaType: "photo", maxWidth: 1280, maxHeight: 1280, quality: 0.7, includeBase64: true },
                 async (response) => {
                   setIsTakingPhoto(false);
                   if (response.didCancel || response.errorCode) {
@@ -1803,7 +1879,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
           text: "🖼️ Choose from Gallery",
           onPress: () => {
             launchImageLibrary(
-              { mediaType: "photo", quality: 0.85, includeBase64: true },
+              { mediaType: "photo", maxWidth: 1280, maxHeight: 1280, quality: 0.7, includeBase64: true },
               async (response) => {
                 if (response.didCancel || response.errorCode) return;
                 if (response.assets && response.assets.length > 0) {
@@ -1834,7 +1910,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
       if (!result.success || !result.items || result.items.length === 0) {
         setPhotoProductScanningLoading(false);
         Alert.alert(
-          "No Matching Products Found",
+          result.success ? "No Matching Products Found" : "Scan Error",
           result.error || "Could not match any products in this photo with your stored inventory. Ensure labels are visible and try again."
         );
         return;
@@ -1926,13 +2002,16 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
       const selectedSub = sharedSubcategories.find(s => s.id === selectedSubcategory);
       const catName = selectedCat?.name || selectedCat?.categoryName || "";
       const subName = selectedSub?.name || selectedSub?.categoryName || "";
+      const queryCat = isMainCategoryManuallySelectedRef.current ? catName : "";
+      const querySub = isSubcategoryManuallySelectedRef.current ? subName : "";
 
       try {
         const resolved = await resolveOrCreateHSN({
-          category: catName,
-          subcategory: subName,
+          category: queryCat,
+          subcategory: querySub,
           brand: predictBrand,
           productName: predictName,
+          apiCategory: predictApiCategoryRef.current,
         });
 
         if (resolved) {
@@ -1956,13 +2035,25 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
                 ))
           );
 
+          const resolvedMainNorm = normalizeCatName(resolved.mainCategory || "");
+          const currentMainNorm = normalizeCatName(catName);
+          const needsMainCategoryUpdate = Boolean(
+            !isMainCategoryManuallySelectedRef.current &&
+              resolvedMainNorm &&
+              (!selectedMainCategory ||
+                (resolvedMainNorm !== currentMainNorm && resolvedMainNorm !== "general"))
+          );
+
           if (
-            predictName.trim().length >= 3 &&
-            (!selectedMainCategory ||
+            (predictName.trim().length >= 3 || Boolean(predictApiCategoryRef.current)) &&
+            (needsMainCategoryUpdate ||
               (!selectedSubcategory && !isSubcategoryManuallySelectedRef.current) ||
               hasUnsyncedDescription)
           ) {
-            await ensureAutoCategoryRef.current(resolved, { forceSubcategory: true });
+            await ensureAutoCategoryRef.current(resolved, {
+              forceMainCategory: needsMainCategoryUpdate,
+              forceSubcategory: true,
+            });
           }
         } else {
           setHsnSuggestedItem(null);
@@ -1996,6 +2087,9 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
           }
           if (predictModalVisible && !isRestaurantPurchase) {
             const derived = deriveCategoryFromHSN(validation.code);
+            const hasSpecificDerivedMain = Boolean(
+              derived.mainCategory && normalizeCatName(derived.mainCategory) !== "general"
+            );
             await ensureAutoCategoryRef.current(
               {
                 mainCategory: derived.mainCategory,
@@ -2003,7 +2097,10 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
                 category: derived.fullCategory,
                 description: res.description,
               },
-              { forceSubcategory: !isSubcategoryManuallySelectedRef.current }
+              {
+                forceMainCategory: !isMainCategoryManuallySelectedRef.current && hasSpecificDerivedMain,
+                forceSubcategory: !isSubcategoryManuallySelectedRef.current,
+              }
             );
           }
         }
@@ -2171,10 +2268,11 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
     let resolvedForSave = null;
     if (!finalHsnCode) {
       resolvedForSave = await resolveOrCreateHSN({
-        category: currentCatName,
-        subcategory: currentSubName,
+        category: isMainCategoryManuallySelectedRef.current ? currentCatName : "",
+        subcategory: isSubcategoryManuallySelectedRef.current ? currentSubName : "",
         brand: predictBrand,
         productName: predictName,
+        apiCategory: predictApiCategoryRef.current,
       });
       if (resolvedForSave?.hsnCode) {
         finalHsnCode = resolvedForSave.hsnCode;
@@ -2196,11 +2294,25 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
     let savedCategoryName = currentCatName;
     let savedSubcategoryName = currentSubName;
 
-    if (!resolvedMainCatId || !resolvedSubCatId || (!isRestaurantPurchase && categoryPayload.description)) {
-      const synced = await ensureCategoryAndSubcategoryFromHsn(categoryPayload);
-      if (!resolvedMainCatId && synced.mainCategoryId) {
+    const shouldForceMainForSave = Boolean(
+      !isMainCategoryManuallySelectedRef.current &&
+        categoryPayload.mainCategory &&
+        normalizeCatName(categoryPayload.mainCategory) !== "general" &&
+        normalizeCatName(categoryPayload.mainCategory) !== normalizeCatName(savedCategoryName)
+    );
+
+    if (!resolvedMainCatId || !resolvedSubCatId || shouldForceMainForSave || (!isRestaurantPurchase && categoryPayload.description)) {
+      const synced = await ensureCategoryAndSubcategoryFromHsn(categoryPayload, {
+        forceMainCategory: shouldForceMainForSave,
+      });
+      if ((!resolvedMainCatId || shouldForceMainForSave) && synced.mainCategoryId) {
+        const changedMain = resolvedMainCatId && resolvedMainCatId !== synced.mainCategoryId;
         resolvedMainCatId = synced.mainCategoryId;
         savedCategoryName = synced.mainCategoryName || savedCategoryName;
+        if (changedMain && synced.subcategoryId) {
+          resolvedSubCatId = synced.subcategoryId;
+          savedSubcategoryName = synced.subcategoryName || savedSubcategoryName;
+        }
       }
       if (!resolvedSubCatId && synced.subcategoryId) {
         resolvedSubCatId = synced.subcategoryId;
@@ -2834,6 +2946,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
                 setSelectedSubcategory("");
                 isMainCategoryManuallySelectedRef.current = false;
                 isSubcategoryManuallySelectedRef.current = false;
+                predictApiCategoryRef.current = "";
                 setMainCategoryError("");
                 setSubcategoryError("");
                 setPredictBrand("");
@@ -3024,6 +3137,7 @@ function RetailScanScreen({ navigation, route, isRestaurant: propIsRestaurant, i
                             setSelectedSubcategory(item.subcategoryId || "");
                             isMainCategoryManuallySelectedRef.current = Boolean(item.categoryId);
                             isSubcategoryManuallySelectedRef.current = Boolean(item.subcategoryId);
+                            predictApiCategoryRef.current = item.apiCategory || "";
                             setMainCategoryError("");
                             setSubcategoryError("");
                             setPredictBrand(item.brand || "");

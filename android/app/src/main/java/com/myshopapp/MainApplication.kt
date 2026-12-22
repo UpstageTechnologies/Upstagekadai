@@ -20,6 +20,7 @@ class MainApplication : Application(), ReactApplication {
           add(BackgroundRemoverPackage())
           add(BluetoothPrinterPackage())
           add(UpiNotificationListenerPackage())
+          add(LocationGeocoderPackage())
         },
     )
   }
